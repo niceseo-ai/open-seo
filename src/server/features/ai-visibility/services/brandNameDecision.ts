@@ -10,12 +10,15 @@
 export const JEV_MODEL = "typesafe/jev-1.13";
 export const JEV_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions";
 /**
- * One weekly pass over the whole client list stays at or under this. The
- * 23 Sep answers (336, 253 needing Jev) cost $0.0112, so this leaves room for
- * about 4x more clients before answers fall back to the matcher.
- * Four-engine monthly sweeps roughly double weekly answers at ~100 clients.
+ * Jev spend in any rolling 7 days (JEV_BUDGET_WINDOW_MS) stays at or under
+ * this, across the whole client list. The 23 Sep answers (336, 253 needing
+ * Jev) cost $0.0112, so this leaves room for about 4x more clients before
+ * answers are left undecided. Four-engine monthly sweeps roughly double
+ * weekly answers at ~100 clients.
  */
 export const WEEKLY_JEV_CAP_USD = 0.1;
+/** The window WEEKLY_JEV_CAP_USD covers. */
+export const JEV_BUDGET_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 /** Published Jev input price. Output tokens are not billed. */
 export const JEV_USD_PER_INPUT_TOKEN = 0.042 / 1_000_000;
 
@@ -25,10 +28,11 @@ export const NAMED_INSTRUCTIONS =
 export type NameSource = "literal" | "jev" | "matcher_fallback";
 
 export type NameGrade = {
-  named: boolean;
+  /** Null (unknown) when Jev could not decide: missing, down, capped or invalid. */
+  named: boolean | null;
   /** Null when Jev was not asked. */
   p: number | null;
-  /** True when Jev was asked and 0.1 < p < 0.9. */
+  /** True when Jev returned 0.1 < p < 0.9, or could not decide at all. */
   unsure: boolean;
   source: NameSource;
 };
@@ -38,6 +42,8 @@ export type NameBudget = {
   capUsd: number;
   /** Consecutive failed Jev calls in this pass (shared like the spend). */
   failures?: number;
+  /** Spend that completed runs already recorded in the window, before this pass. */
+  priorSpentUsd?: number;
 };
 
 export type JevDecisionBody = {
@@ -376,42 +382,45 @@ export function gradeFromProbability(p: number): {
   };
 }
 
-function fallbackGrade(named: boolean): NameGrade {
-  return { named, p: null, unsure: false, source: "matcher_fallback" };
+// No decision is not "not named": an outage must never read as a drop.
+function fallbackGrade(): NameGrade {
+  return { named: null, p: null, unsure: true, source: "matcher_fallback" };
 }
 
 /**
  * Literal brand string → named, and Jev is not called.
  * Otherwise ask Jev. p >= 0.5 counts as named. 0.1 < p < 0.9 is unsure.
- * A failed or over-budget call keeps the previous matcher result.
+ * A missing, failed or over-budget Jev call is undecided (named: null).
  */
 export async function gradeAnswerName(input: {
   brand: string;
   website: string;
   text: string;
   askJev?: (body: JevDecisionBody) => Promise<JevNamedAnswer>;
-  fallbackNamed?: boolean;
   budget?: NameBudget;
 }): Promise<NameGrade> {
   if (literalBrandInAnswer(input.text, input.brand)) {
     return { named: true, p: null, unsure: false, source: "literal" };
   }
-  const fallbackNamed = input.fallbackNamed === true;
-  if (!input.askJev) return fallbackGrade(fallbackNamed);
+  if (!input.askJev) return fallbackGrade();
 
   // After MAX_JEV_FAILURES failed calls in a row (Jev down or hanging), stop
   // asking for the rest of the pass so a dead Jev costs at most 3 timeouts.
   if (input.budget && (input.budget.failures ?? 0) >= MAX_JEV_FAILURES) {
-    return fallbackGrade(fallbackNamed);
+    return fallbackGrade();
   }
   const body = jevDecisionBody(input.brand, input.website, input.text);
   const estimate = estimateJevCostUsd(body);
-  if (input.budget && input.budget.spentUsd + estimate > input.budget.capUsd) {
-    return fallbackGrade(fallbackNamed);
+  if (
+    input.budget &&
+    (input.budget.priorSpentUsd ?? 0) + input.budget.spentUsd + estimate >
+      input.budget.capUsd
+  ) {
+    return fallbackGrade();
   }
   const failed = () => {
     if (input.budget) input.budget.failures = (input.budget.failures ?? 0) + 1;
-    return fallbackGrade(fallbackNamed);
+    return fallbackGrade();
   };
 
   try {

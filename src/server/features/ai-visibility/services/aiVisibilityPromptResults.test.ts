@@ -99,7 +99,9 @@ describe("extractPromptResults", () => {
     expect(results.summary).toEqual({
       questionsChecked: 2,
       questionsWithBrand: 2,
+      questionsUndecided: 0,
       namedByModel: { chatgpt: 1, claude: 1 },
+      undecidedByModel: { chatgpt: 0, claude: 0 },
     });
     expect(formatPromptResultLines(results).slice(0, 3)).toEqual([
       "Prompt results (run run_1):",
@@ -149,9 +151,58 @@ describe("extractPromptResults", () => {
     expect(results.summary).toEqual({
       questionsChecked: 0,
       questionsWithBrand: 0,
+      questionsUndecided: 1,
       namedByModel: { chatgpt: 0, gemini: 0 },
+      undecidedByModel: { chatgpt: 1, gemini: 0 },
     });
+    expect(formatPromptResultLines(results)).toContain(
+      "- q1: undecided (name check unavailable for chatgpt)",
+    );
     expect(formatPromptResultLines(results)).toContain("- q2: not measured");
+  });
+
+  it("never reads an undecided engine as not named next to a decided one", () => {
+    const undecided = {
+      brandMentioned: null,
+      nameSource: "matcher_fallback",
+      nameUnsure: true,
+    };
+    const detail = detailWith([
+      {
+        promptId: "p1",
+        prompt: "no engine named it, one undecided",
+        results: [
+          success({ brandMentioned: false, nameSource: "jev" }),
+          success({ model: "claude", ...undecided }),
+        ],
+      },
+      {
+        promptId: "p2",
+        prompt: "one engine named it, one undecided",
+        results: [success(), success({ model: "claude", ...undecided })],
+      },
+      {
+        promptId: "p3",
+        prompt: "decided not named",
+        results: [success({ brandMentioned: false, nameSource: "jev" })],
+      },
+    ]);
+
+    const results = extractPromptResults(detail, run);
+
+    // p1 is not counted as checked-and-not-named; p2 still counts as named.
+    expect(results.summary).toEqual({
+      questionsChecked: 2,
+      questionsWithBrand: 1,
+      questionsUndecided: 1,
+      namedByModel: { chatgpt: 1, claude: 0 },
+      undecidedByModel: { chatgpt: 0, claude: 2 },
+    });
+    expect(formatPromptResultLines(results).slice(1, 4)).toEqual([
+      "- no engine named it, one undecided: undecided (name check unavailable for claude)",
+      "- one engine named it, one undecided: named by chatgpt",
+      "- decided not named: named by none",
+    ]);
   });
 
   it.each([

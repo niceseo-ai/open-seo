@@ -480,3 +480,30 @@ describe("manual queue persistence and ownership", () => {
     ]);
   });
 });
+
+const spend = (usd: number) => JSON.stringify({ jevSpendUsd: usd });
+
+describe("weekly Jev spend window", () => {
+  it("sums Jev spend of runs completed in the window, and nothing else", async () => {
+    for (const [id, status, finishedAt, detail] of [
+      ["in_window", "completed", "2026-11-25T10:00:00.000Z", spend(0.03)],
+      ["at_start", "completed", "2026-11-23T12:00:00.000Z", spend(0.02)],
+      ["too_old", "completed", "2026-11-23T11:59:59.999Z", spend(0.5)],
+      ["failed", "failed", "2026-11-26T00:00:00.000Z", spend(9)],
+      ["no_jev_field", "completed", "2026-11-27T00:00:00.000Z", "{}"],
+      ["running", "running", null, null],
+    ]) {
+      await client.execute({
+        sql: "INSERT INTO ai_visibility_runs (id,config_id,project_id,prompt_set_version,status,finished_at,detail) VALUES (?,?,?,1,?,?,?)",
+        args: [id!, `c_${id}`, "project_1", status!, finishedAt!, detail!],
+      });
+    }
+
+    await expect(
+      AiVisibilityRepository.sumJevSpendSince("2026-11-23T12:00:00.000Z"),
+    ).resolves.toBeCloseTo(0.05, 10);
+    await expect(
+      AiVisibilityRepository.sumJevSpendSince("2026-11-28T00:00:00.000Z"),
+    ).resolves.toBe(0);
+  });
+});

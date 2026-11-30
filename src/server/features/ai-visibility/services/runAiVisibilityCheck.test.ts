@@ -1,6 +1,7 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access -- tests read stored run detail back with JSON.parse */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
+import { JEV_BUDGET_WINDOW_MS, WEEKLY_JEV_CAP_USD } from "./brandNameDecision";
 import { runAiVisibilityCheck } from "./runAiVisibilityCheck";
 
 const mocks = vi.hoisted(() => ({
@@ -9,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   getProjectForOrganization: vi.fn(),
   getActivePromptsForConfig: vi.fn(),
   getCompletedRunsForConfig: vi.fn(),
+  sumJevSpendSince: vi.fn(),
   updateRun: vi.fn(),
   updateRunIfInFlight:
     vi.fn<typeof AiVisibilityRepository.updateRunIfInFlight>(),
@@ -41,6 +43,7 @@ vi.mock(
     AiVisibilityRepository: {
       getActivePromptsForConfig: mocks.getActivePromptsForConfig,
       getCompletedRunsForConfig: mocks.getCompletedRunsForConfig,
+      sumJevSpendSince: mocks.sumJevSpendSince,
       updateRun: mocks.updateRun,
       updateRunIfInFlight: mocks.updateRunIfInFlight,
       updateConfig: mocks.updateConfig,
@@ -85,6 +88,26 @@ const config = {
   createdAt: "2026-01-01T00:00:00.000Z",
 };
 
+/** A successful explorer answer per entry, with only the fields grading reads. */
+function explorerAnswer(
+  answers: Array<{ model?: string; text: string; brandMentioned: boolean }>,
+) {
+  return {
+    results: answers.map((answer) => ({
+      status: "success",
+      model: "chat_gpt",
+      ...answer,
+    })),
+  };
+}
+
+/** The latest run's stored completion. */
+function lastCompletion() {
+  return mocks.updateRunIfInFlight.mock.calls.findLast(
+    (call) => call[1]?.status === "completed",
+  )?.[1];
+}
+
 describe("runAiVisibilityCheck", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -109,6 +132,7 @@ describe("runAiVisibilityCheck", () => {
       { id: "prompt_1", prompt: "best tools" },
     ]);
     mocks.getCompletedRunsForConfig.mockResolvedValue([]);
+    mocks.sumJevSpendSince.mockResolvedValue(0);
   });
 
   it("uses a literal name without Jev, and does not count Hunter Exteriors", async () => {
@@ -195,36 +219,25 @@ describe("runAiVisibilityCheck", () => {
     expect(detail.jevSpendUsd).toBeCloseTo(0.00004);
   });
 
-  it("keeps promptExplorer's own verdict when Jev fails (Grok r2)", async () => {
+  it("records Jev being down as undecided, never as a measured 'not named'", async () => {
     mocks.getValidatedConfig.mockResolvedValue({
       ...config,
-      brand: "Truewoods",
+      brand: "Acme Timber",
       platforms: '["chat_gpt"]',
     });
     mocks.getActivePromptsForConfig.mockResolvedValue([
       { id: "p1", prompt: "who" },
     ]);
     mocks.askJevNamed.mockRejectedValue(new Error("jev_timeout"));
-    mocks.explorePrompt.mockResolvedValueOnce({
-      prompt: "who",
-      highlightBrand: "Truewoods",
-      fetchedAt: new Date().toISOString(),
-      results: [
+    // promptExplorer matched only a citation link; Jev must rule on the name.
+    mocks.explorePrompt.mockResolvedValueOnce(
+      explorerAnswer([
         {
-          status: "success",
-          model: "chat_gpt",
-          modelName: "gpt",
-          text: "A Vernon timber shop is often recommended for live-edge tables.",
-          citations: [
-            { url: "https://truewoodstimber.com/about", title: "About" },
-          ],
-          fanOutQueries: [],
+          text: "A timber shop in town is often recommended for live-edge tables.",
           brandMentioned: true,
-          outputTokens: 10,
-          webSearch: true,
         },
-      ],
-    });
+      ]),
+    );
 
     await runAiVisibilityCheck({
       configId: "config_1",
@@ -233,14 +246,145 @@ describe("runAiVisibilityCheck", () => {
       trigger: "manual",
     });
 
-    const completedUpdate = mocks.updateRunIfInFlight.mock.calls.find(
-      (call) => call[1]?.status === "completed",
-    );
-    const detail = JSON.parse(String(completedUpdate?.[1]?.detail));
+    const completed = lastCompletion();
+    // PR #39 stored promptsChecked 1, promptsWithBrand 0 here: a false drop.
+    expect(completed).toMatchObject({
+      promptsChecked: 0,
+      promptsWithBrand: null,
+    });
+    const detail = JSON.parse(String(completed?.detail));
+    expect(detail.promptsUndecided).toBe(1);
     expect(detail.prompts[0].results[0]).toMatchObject({
-      brandMentioned: true,
+      brandMentioned: null,
       nameSource: "matcher_fallback",
       nameProbability: null,
+      nameUnsure: true,
     });
+  });
+
+  it("leaves answers after a mid-pass cap hit undecided, so the count is unknown, not lower", async () => {
+    mocks.getValidatedConfig.mockResolvedValue({
+      ...config,
+      brand: "Acme Timber",
+      platforms: '["chat_gpt","claude"]',
+    });
+    mocks.getActivePromptsForConfig.mockResolvedValue([
+      { id: "p1", prompt: "first" },
+      { id: "p2", prompt: "second" },
+    ]);
+    mocks.askJevNamed.mockResolvedValue({
+      p: 0.04,
+      costUsd: WEEKLY_JEV_CAP_USD - 0.000001,
+    });
+    const other = "A timber shop in town builds tables.";
+    mocks.explorePrompt
+      .mockResolvedValueOnce(
+        explorerAnswer([{ text: other, brandMentioned: false }]),
+      )
+      .mockResolvedValueOnce(
+        explorerAnswer([
+          { text: other, brandMentioned: false },
+          { model: "claude", text: other, brandMentioned: false },
+        ]),
+      );
+
+    await runAiVisibilityCheck({
+      configId: "config_1",
+      projectId: "project_1",
+      billingCustomer,
+      trigger: "scheduled",
+      nameBudget: { spentUsd: 0, capUsd: WEEKLY_JEV_CAP_USD },
+    });
+
+    expect(mocks.askJevNamed).toHaveBeenCalledTimes(1);
+    const completed = lastCompletion();
+    expect(completed).toMatchObject({
+      promptsChecked: 1,
+      promptsWithBrand: null,
+    });
+    const detail = JSON.parse(String(completed?.detail));
+    expect(detail.promptsUndecided).toBe(1);
+    expect(detail.prompts[1].results).toMatchObject([
+      { brandMentioned: null },
+      { brandMentioned: null },
+    ]);
+  });
+
+  it("does not reset the weekly Jev cap on the next scheduler tick", async () => {
+    mocks.getValidatedConfig.mockResolvedValue({
+      ...config,
+      brand: "Acme Timber",
+      platforms: '["chat_gpt"]',
+    });
+    mocks.getActivePromptsForConfig.mockResolvedValue([
+      { id: "p1", prompt: "who" },
+    ]);
+    mocks.askJevNamed.mockResolvedValue({
+      p: 0.97,
+      costUsd: WEEKLY_JEV_CAP_USD - 0.000001,
+    });
+    const answer = () =>
+      explorerAnswer([
+        { text: "A timber shop in town builds tables.", brandMentioned: false },
+      ]);
+    // Each tick builds a fresh budget, exactly like runScheduledAiVisibilityChecks.
+    const tick = () =>
+      runAiVisibilityCheck({
+        configId: "config_1",
+        projectId: "project_1",
+        billingCustomer,
+        trigger: "scheduled",
+        nameBudget: { spentUsd: 0, capUsd: WEEKLY_JEV_CAP_USD },
+      });
+
+    mocks.explorePrompt.mockResolvedValueOnce(answer());
+    await tick();
+    const since = Date.parse(String(mocks.sumJevSpendSince.mock.calls[0]?.[0]));
+    expect(Date.now() - since).toBeGreaterThanOrEqual(JEV_BUDGET_WINDOW_MS);
+    expect(Date.now() - since).toBeLessThan(JEV_BUDGET_WINDOW_MS + 60_000);
+
+    // Next tick, 5 minutes later: the ledger now holds the first run's spend.
+    const first = JSON.parse(String(lastCompletion()?.detail));
+    mocks.sumJevSpendSince.mockResolvedValue(first.jevSpendUsd);
+    mocks.explorePrompt.mockResolvedValueOnce(answer());
+    await tick();
+
+    expect(mocks.askJevNamed).toHaveBeenCalledTimes(1);
+    const second = JSON.parse(String(lastCompletion()?.detail));
+    expect(second.prompts[0].results[0].brandMentioned).toBeNull();
+  });
+
+  it("asks Jev nothing when the spend ledger cannot be read", async () => {
+    mocks.getValidatedConfig.mockResolvedValue({
+      ...config,
+      brand: "Acme Timber",
+      platforms: '["chat_gpt"]',
+    });
+    mocks.getActivePromptsForConfig.mockResolvedValue([
+      { id: "p1", prompt: "who" },
+    ]);
+    mocks.sumJevSpendSince.mockRejectedValue(new Error("d1 down"));
+    const logged = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    mocks.explorePrompt.mockResolvedValueOnce(
+      explorerAnswer([
+        { text: "A timber shop in town builds tables.", brandMentioned: false },
+      ]),
+    );
+
+    await runAiVisibilityCheck({
+      configId: "config_1",
+      projectId: "project_1",
+      billingCustomer,
+      trigger: "scheduled",
+      nameBudget: { spentUsd: 0, capUsd: WEEKLY_JEV_CAP_USD },
+    });
+
+    expect(mocks.askJevNamed).not.toHaveBeenCalled();
+    expect(logged).toHaveBeenCalledWith(
+      expect.stringContaining("ledger unreadable"),
+      expect.any(Error),
+    );
   });
 });

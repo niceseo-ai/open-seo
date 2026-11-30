@@ -4,15 +4,18 @@ import {
   count,
   desc,
   eq,
+  gte,
   inArray,
   isNull,
   lte,
   like,
   ne,
   notInArray,
+  sql,
 } from "drizzle-orm";
 import type { InferInsertModel } from "drizzle-orm";
 import { db } from "@/db";
+import { getDatabaseProvider } from "@/db/provider";
 import { pausedScheduledSeoProjects } from "@/server/features/projects/services/scheduledSeoPauses";
 import {
   aiVisibilityConfigs,
@@ -292,6 +295,28 @@ async function getCompletedRunsForConfig(configId: string, limit: number) {
     .limit(limit);
 }
 
+/**
+ * Jev spend (`detail.jevSpendUsd`) of runs completed at or after `sinceIso`,
+ * summed in SQL so answer text is never loaded. finishedAt is always app-
+ * written ISO, so the text comparison is chronological in both databases.
+ */
+async function sumJevSpendSince(sinceIso: string): Promise<number> {
+  const spend =
+    getDatabaseProvider() === "postgres"
+      ? sql<number>`coalesce(sum((${aiVisibilityRuns.detail}::jsonb ->> 'jevSpendUsd')::double precision), 0)`
+      : sql<number>`coalesce(sum(json_extract(${aiVisibilityRuns.detail}, '$.jevSpendUsd')), 0)`;
+  const [row] = await db
+    .select({ spend })
+    .from(aiVisibilityRuns)
+    .where(
+      and(
+        eq(aiVisibilityRuns.status, "completed"),
+        gte(aiVisibilityRuns.finishedAt, sinceIso),
+      ),
+    );
+  return Number(row?.spend ?? 0);
+}
+
 async function getPromptsForConfig(configId: string) {
   return db
     .select()
@@ -483,6 +508,7 @@ export const AiVisibilityRepository = {
   getActiveRunForConfig,
   getLatestCompletedRunForConfig,
   getCompletedRunsForConfig,
+  sumJevSpendSince,
   getPromptsForConfig,
   getActivePromptsForConfig,
   countActivePromptsForConfig,

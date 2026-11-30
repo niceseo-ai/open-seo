@@ -91,7 +91,6 @@ describe("gradeAnswerName", () => {
       website: "jacexteriors.net",
       text,
       askJev,
-      fallbackNamed: true,
     });
     expect(askJev).toHaveBeenCalledTimes(1);
     expect(grade.named).toBe(false);
@@ -143,11 +142,12 @@ describe("gradeAnswerName", () => {
       website: "truewoodstimber.com",
       text: `${"Truewood Timber & Furniture. ".repeat(4000)}`,
       askJev,
-      fallbackNamed: false,
       budget,
     });
     expect(second.source).toBe("matcher_fallback");
-    expect(second.named).toBe(false);
+    // A cap hit is undecided (unknown), never a definite "not named".
+    expect(second.named).toBeNull();
+    expect(second.unsure).toBe(true);
     expect(askJev).toHaveBeenCalledTimes(1);
     expect(budget.spentUsd).toBeLessThanOrEqual(WEEKLY_JEV_CAP_USD);
   });
@@ -747,13 +747,12 @@ describe("gradeAnswerName", () => {
         website: "truewoodstimber.com",
         text: "Truewood Timber & Furniture.",
         askJev: down,
-        fallbackNamed: true,
         budget,
       });
       expect(grade).toEqual({
-        named: true,
+        named: null,
         p: null,
-        unsure: false,
+        unsure: true,
         source: "matcher_fallback",
       });
     }
