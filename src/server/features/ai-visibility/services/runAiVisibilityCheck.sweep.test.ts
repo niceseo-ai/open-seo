@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   explorePrompt: vi.fn(),
   reclaimStaleRunsForConfig: vi.fn(),
   askJevNamed: vi.fn(),
+  admitAiVisibilityRun: vi.fn(async () => true),
 }));
 
 vi.mock(
@@ -46,6 +47,10 @@ vi.mock(
       updateConfig: mocks.updateConfig,
     },
   }),
+);
+vi.mock(
+  "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts",
+  () => ({ admitAiVisibilityRun: mocks.admitAiVisibilityRun }),
 );
 vi.mock("./aiVisibilityRunGuards", () => ({
   beginAiVisibilityRun: mocks.beginAiVisibilityRun,

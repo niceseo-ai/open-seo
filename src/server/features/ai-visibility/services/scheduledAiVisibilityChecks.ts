@@ -1,6 +1,11 @@
 import { runQueuedManualAiVisibilityChecks } from "./manualAiVisibilityQueue";
 import { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
-import { countAiVisibilityRunsSince } from "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts";
+import {
+  AI_VISIBILITY_DAILY_RUN_CAP,
+  MAX_RUNS_PER_CONFIG_PER_DAY,
+  countAiVisibilityRunsSince,
+  dayAgoIso,
+} from "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts";
 import { reconcileStaleAiVisibilityRuns } from "@/server/features/ai-visibility/services/aiVisibilityReconciler";
 import { decideSweep } from "@/server/features/ai-visibility/services/aiVisibilitySweep";
 import { WEEKLY_JEV_CAP_USD } from "@/server/features/ai-visibility/services/brandNameDecision";
@@ -14,24 +19,6 @@ import {
 
 /** Back off failed scheduled runs: 1 h, then 2 h, then the regular slot. */
 const SCHEDULED_RUN_FAILURE_BACKOFF_MS = 60 * 60 * 1000;
-/**
- * Runs (any trigger) one config may have in a rolling day before a failed run
- * stops retrying early and waits for its regular slot. A config that spends
- * and then fails is attempted at most this many times per interval.
- */
-const MAX_RUNS_PER_CONFIG_PER_DAY = 3;
-/**
- * Runs (any trigger) the whole estate may have in a rolling day before the
- * scheduler starts no more; due configs stay due. Mirrors the Sam loop daily
- * run cap. Fits a day on which every tracker is due, plus retries, up to ~50
- * trackers; past that, make it an env var like SAM_LOOP_DAILY_RUN_CAP.
- */
-const AI_VISIBILITY_DAILY_RUN_CAP = 100;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-function dayAgoIso(): string {
-  return new Date(Date.now() - DAY_MS).toISOString();
-}
 
 /**
  * Where a failed or discarded scheduled run goes next: 1 h, then 2 h, never
@@ -102,7 +89,9 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
     return check;
   };
 
-  // The same cap also covers manually queued work processed above.
+  // runBudget and the per-config count below only skip doomed claims. The
+  // binding caps are admitAiVisibilityRun's atomic check, which every trigger,
+  // including the manual queue above, passes before any paid call.
   let started = 0;
   let skippedFree = 0;
   let skippedNoPrompts = 0;
@@ -112,6 +101,7 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
   let runErrors = 0;
   let runsAttempted = 0;
   let stoppedByRunCap = false;
+  let skippedConfigCap = 0;
 
   for (const config of dueConfigs) {
     try {
@@ -185,6 +175,16 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
         break;
       }
 
+      // At its own cap the config stays due, unclaimed. An unreadable count
+      // throws to the catch below: no claim, no run.
+      if (
+        (await countAiVisibilityRunsSince(dayAgoIso(), config.id)) >=
+        MAX_RUNS_PER_CONFIG_PER_DAY
+      ) {
+        skippedConfigCap++;
+        continue;
+      }
+
       const claimed = await AiVisibilityRepository.claimDueConfig({
         configId: config.id,
         projectId: config.projectId,
@@ -227,6 +227,17 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
       }
 
       if (result.ok) {
+        if (result.outcome === "capped") {
+          // Refused before any spend: give the slot back so it stays due.
+          stoppedByRunCap = true;
+          await AiVisibilityRepository.claimDueConfig({
+            configId: config.id,
+            projectId: config.projectId,
+            observedNextRunAt: nextRunAt,
+            nextRunAt: observedNextRunAt,
+          });
+          continue;
+        }
         if (result.outcome === "reclaimed") {
           // Results were discarded — retry soon instead of losing the interval.
           runErrors++;
@@ -269,6 +280,7 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
     runsAttempted,
     runBudget,
     stoppedByRunCap,
+    skippedConfigCap,
     skippedFree,
     skippedNoPrompts,
     skippedOffWeek,

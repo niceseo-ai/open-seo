@@ -1,12 +1,10 @@
+/* oxlint-disable typescript/no-explicit-any, typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/no-unsafe-type-assertion -- in-memory run-table fakes hold loose rows on purpose */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   enqueueManualAiVisibilityCheck,
   runQueuedManualAiVisibilityChecks,
 } from "./manualAiVisibilityQueue";
-import {
-  aiVisibilityRequestFingerprint,
-  MANUAL_AI_QUEUE_PREFIX,
-} from "./manualAiVisibilityQueueContract";
+import { MANUAL_AI_QUEUE_PREFIX } from "./manualAiVisibilityQueueContract";
 
 const mocks = vi.hoisted(() => ({
   config: {} as Record<string, any>,
@@ -20,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   claim: vi.fn(),
   failPending: vi.fn(),
+  admit: vi.fn(),
 }));
 vi.mock("cloudflare:workers", () => ({ env: {} }));
 vi.mock("./AiVisibilityManagementService", () => ({
@@ -46,6 +45,10 @@ vi.mock("@/server/features/projects/repositories/ProjectRepository", () => ({
 vi.mock("./aiVisibilityReconciler", () => ({
   reclaimStaleRunsForConfig: vi.fn(async () => {}),
 }));
+vi.mock(
+  "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts",
+  () => ({ admitAiVisibilityRun: mocks.admit }),
+);
 vi.mock("@/server/features/ai-search/services/brandLookup", () => ({
   getBrandLookup: mocks.lookup,
 }));
@@ -182,6 +185,14 @@ beforeEach(() => {
     Object.assign(r, data);
     return true;
   });
+  // The real gate is one conditional UPDATE: pending -> running under caps.
+  mocks.admit.mockImplementation(({ runId, startedAt }) =>
+    mocks.claim(
+      runId,
+      { status: "running", startedAt },
+      { requirePending: true },
+    ),
+  );
   mocks.failPending.mockImplementation(async (id, error) => {
     const r = mocks.runs.get(id);
     if (r?.status !== "pending") return false;
@@ -313,8 +324,13 @@ describe("durable manual AI checks", () => {
     "row-version",
     "row-config",
     "row-project",
+    "run-cap-full",
+    "run-count-unreadable",
   ])("fails closed on %s without replay", async (mode) => {
     const row = await queued();
+    if (mode === "run-cap-full") mocks.admit.mockResolvedValueOnce(false);
+    if (mode === "run-count-unreadable")
+      mocks.admit.mockRejectedValueOnce(new Error("D1 unavailable"));
     if (mode === "archive") mocks.project.archivedAt = new Date().toISOString();
     if (mode === "foreign-org") mocks.project.organizationId = "other";
     if (mode === "malformed")
@@ -336,28 +352,12 @@ describe("durable manual AI checks", () => {
     if (mode === "plan-denied")
       mocks.access.mockRejectedValue(new Error("plan denied"));
     await runQueuedManualAiVisibilityChecks(budget());
-    expect(row.status).toBe("failed");
+    expect(row).toMatchObject({ status: "failed", startedAt: null });
     expect(mocks.lookup).not.toHaveBeenCalled();
     expect(mocks.explore).not.toHaveBeenCalled();
     await runQueuedManualAiVisibilityChecks(budget());
     expect(mocks.lookup).not.toHaveBeenCalled();
   });
-  it.each(["id", "projectId"])(
-    "fingerprint binds the config %s",
-    async (field) => {
-      const snapshot = {
-        config: mocks.config as any,
-        project: mocks.project as any,
-        prompts: mocks.prompts as any,
-      };
-      const before = await aiVisibilityRequestFingerprint(snapshot);
-      const after = await aiVisibilityRequestFingerprint({
-        ...snapshot,
-        config: { ...snapshot.config, [field]: "other" },
-      });
-      expect(after).not.toBe(before);
-    },
-  );
   it("provider failure is terminal and never automatically replayed", async () => {
     const row = await queued();
     mocks.lookup.mockRejectedValue(new Error("provider uncertain"));

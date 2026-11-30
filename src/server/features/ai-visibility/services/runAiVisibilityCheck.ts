@@ -1,4 +1,3 @@
-import { nameVerdict, type NameVerdict } from "./aiVisibilityPromptResults";
 import { aiVisibilityRequestFingerprint } from "./manualAiVisibilityQueueContract";
 import { pausedScheduledSeoProjects } from "@/server/features/projects/services/scheduledSeoPauses";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
@@ -13,6 +12,7 @@ import {
 } from "@/server/features/ai-visibility/services/brandNameDecision";
 import { askJevNamed } from "@/server/features/ai-visibility/services/jevBrandName";
 import { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
+import { admitAiVisibilityRun } from "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts";
 import {
   AiVisibilityManagementService,
   type AiVisibilityCheckTrigger,
@@ -31,80 +31,14 @@ import {
   promptExplorerModelsForPlatforms,
 } from "@/shared/ai-visibility";
 import { sumMentionsForPlatforms } from "@/shared/ai-visibility-mentions";
-import type {
-  BrandLookupResult,
-  PromptExplorerModel,
-  PromptExplorerResult,
-} from "@/types/schemas/ai-search";
-
-type RunDetail = {
-  source: "dataforseo_llm_mentions";
-  sweep: "full";
-  models: PromptExplorerModel[];
-  promptsAttempted: number;
-  /** Questions left out of promptsChecked because a name check was undecided. */
-  promptsUndecided: number;
-  jevSpendUsd: number;
-  brandLookup: {
-    fetchedAt: string;
-    totalMentions: number | null;
-    partialMentions: boolean;
-    shareOfVoicePct: number | null;
-    perPlatform: BrandLookupResult["perPlatform"];
-    topCitedSources: BrandLookupResult["topPages"];
-  };
-  prompts: Array<{
-    promptId: string;
-    prompt: string;
-    fetchedAt: string | null;
-    error?: string;
-    results: PromptExplorerResult["results"];
-  }>;
-};
-
-function targetSharePct(brandLookup: BrandLookupResult): number | null {
-  const entry = brandLookup.shareOfVoice?.entries.find((row) => row.isTarget);
-  return entry?.sharePct ?? null;
-}
-
-// A provider hiccup ("model temporarily unavailable") leaves no usable answer
-// for a question. Ask once more; a retry that also fails or throws keeps the
-// first result. Each retry is one more paid call, counted in the cost note.
-async function exploreWithOneRetry(
-  ask: () => Promise<PromptExplorerResult>,
-): Promise<{ explorer: PromptExplorerResult; retried: boolean }> {
-  const explorer = await ask();
-  if (nameVerdict(explorer.results) !== "no_answer") {
-    return { explorer, retried: false };
-  }
-  try {
-    const retry = await ask();
-    const usable = nameVerdict(retry.results) !== "no_answer";
-    return { explorer: usable ? retry : explorer, retried: true };
-  } catch {
-    return { explorer, retried: true };
-  }
-}
-
-/**
- * promptsChecked counts decided questions only. While any question is
- * undecided, promptsWithBrand is null (unknown), so no rate or week-over-week
- * change is built from a partial name check: dropping the undecided ones
- * alone would push the rate toward 100% (only literal names stay decided).
- */
-function countPrompts(promptResults: RunDetail["prompts"]) {
-  const verdicts = promptResults.map((row) => nameVerdict(row.results));
-  const count = (verdict: NameVerdict) =>
-    verdicts.filter((v) => v === verdict).length;
-  const promptsChecked = count("named") + count("not_named");
-  const promptsUndecided = count("undecided");
-  return {
-    promptsChecked,
-    promptsUndecided,
-    promptsWithBrand:
-      promptsChecked === 0 || promptsUndecided > 0 ? null : count("named"),
-  };
-}
+import {
+  buildCostNote,
+  countPrompts,
+  exploreWithOneRetry,
+  targetSharePct,
+  type RunDetail,
+} from "./aiVisibilityRunDetail";
+import type { PromptExplorerResult } from "@/types/schemas/ai-search";
 
 /**
  * The scheduler builds a fresh budget every tick, so on its own the "weekly"
@@ -123,23 +57,6 @@ function runJevLedger(runId: string, capUsd: number): JevLedger {
       }),
     settle: (usd) => AiVisibilityRepository.addRunJevSpend({ runId, usd }),
   };
-}
-
-// getBrandLookup exposes no cache/paid signal, and any freshness heuristic
-// mislabels in one direction or the other — say so honestly in both cases.
-function buildCostNote(input: {
-  promptExplorerCalls: number;
-  models: PromptExplorerModel[];
-}): string {
-  const promptPart =
-    input.promptExplorerCalls === 0
-      ? null
-      : `${input.promptExplorerCalls} prompt check(s): fresh (cache skipped)`;
-  const prefix = `full sweep (${input.models.length} engine(s): ${input.models.join(", ")})`;
-  const brandLabel = "brand lookup cache/paid uncertain";
-  return promptPart
-    ? `${prefix}; ${brandLabel}; ${promptPart}`
-    : `${prefix}; ${brandLabel}`;
 }
 
 async function applyNameGrades(
@@ -176,7 +93,7 @@ export async function executeAiVisibilityRun(input: {
   trigger: AiVisibilityCheckTrigger;
   expectedFingerprint?: string;
   expectedPromptSetVersion?: number;
-}): Promise<"completed" | "reclaimed"> {
+}): Promise<"completed" | "reclaimed" | "capped"> {
   const config = await AiVisibilityManagementService.getValidatedConfig(
     input.configId,
     input.projectId,
@@ -221,15 +138,25 @@ export async function executeAiVisibilityRun(input: {
   }
   const lookupPlatforms = brandLookupPlatforms(platforms);
 
-  // CAS like the terminal updates: if the reconciler reclaimed this run
-  // while it sat pending, do not resurrect it — abort before any paid call.
-  const startedAt = new Date().toISOString();
-  const claimed = await AiVisibilityRepository.updateRunIfInFlight(
-    input.runId,
-    { status: "running", startedAt },
-    { requireRunning: false, requirePending: true },
-  );
-  if (!claimed) {
+  // Atomic admission before any paid call: the pending -> running CAS also
+  // checks the estate and per-config daily caps, for every trigger. A run the
+  // reconciler reclaimed stays reclaimed; a capped run is failed unspent. An
+  // unreadable store throws here, before any spend.
+  const admitted = await admitAiVisibilityRun({
+    runId: input.runId,
+    configId: input.configId,
+    startedAt: new Date().toISOString(),
+  });
+  if (!admitted) {
+    if (
+      await AiVisibilityRepository.failPendingRun(
+        input.runId,
+        "AI visibility daily run cap reached; no paid call was made",
+      )
+    ) {
+      console.warn(`AI visibility: run ${input.runId} refused by the run cap`);
+      return "capped";
+    }
     console.warn(
       `AI visibility: run ${input.runId} was reclaimed before it started`,
     );
