@@ -1,5 +1,6 @@
 import { runQueuedManualAiVisibilityChecks } from "./manualAiVisibilityQueue";
 import { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
+import { countAiVisibilityRunsSince } from "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts";
 import { reconcileStaleAiVisibilityRuns } from "@/server/features/ai-visibility/services/aiVisibilityReconciler";
 import { decideSweep } from "@/server/features/ai-visibility/services/aiVisibilitySweep";
 import { WEEKLY_JEV_CAP_USD } from "@/server/features/ai-visibility/services/brandNameDecision";
@@ -11,11 +12,52 @@ import {
   isScheduledAiVisibilityInterval,
 } from "@/shared/ai-visibility";
 
-/** Back off failed scheduled runs so the interval is not lost to a hot loop. */
+/** Back off failed scheduled runs: 1 h, then 2 h, then the regular slot. */
 const SCHEDULED_RUN_FAILURE_BACKOFF_MS = 60 * 60 * 1000;
+/**
+ * Runs (any trigger) one config may have in a rolling day before a failed run
+ * stops retrying early and waits for its regular slot. A config that spends
+ * and then fails is attempted at most this many times per interval.
+ */
+const MAX_RUNS_PER_CONFIG_PER_DAY = 3;
+/**
+ * Runs (any trigger) the whole estate may have in a rolling day before the
+ * scheduler starts no more; due configs stay due. Mirrors the Sam loop daily
+ * run cap. Fits a day on which every tracker is due, plus retries, up to ~50
+ * trackers; past that, make it an env var like SAM_LOOP_DAILY_RUN_CAP.
+ */
+const AI_VISIBILITY_DAILY_RUN_CAP = 100;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-function scheduleRetryAfterFailure(): string {
-  return new Date(Date.now() + SCHEDULED_RUN_FAILURE_BACKOFF_MS).toISOString();
+function dayAgoIso(): string {
+  return new Date(Date.now() - DAY_MS).toISOString();
+}
+
+/**
+ * Where a failed or discarded scheduled run goes next: 1 h, then 2 h, never
+ * past the regular slot it was already claimed to. Fails closed: at the
+ * per-config cap, or when the run history cannot be read, it keeps the slot.
+ */
+async function nextRunAfterFailure(
+  configId: string,
+  regularNextRunAt: string,
+): Promise<string> {
+  let recentRuns: number;
+  try {
+    recentRuns = await countAiVisibilityRunsSince(dayAgoIso(), configId);
+  } catch (error) {
+    console.error(
+      `[cron] AI visibility run history unreadable for config ${configId}; no early retry`,
+      error,
+    );
+    return regularNextRunAt;
+  }
+  if (recentRuns >= MAX_RUNS_PER_CONFIG_PER_DAY) return regularNextRunAt;
+  const retryAt =
+    Date.now() + SCHEDULED_RUN_FAILURE_BACKOFF_MS * Math.max(1, recentRuns);
+  return new Date(
+    Math.min(retryAt, Date.parse(regularNextRunAt)),
+  ).toISOString();
 }
 
 export async function runScheduledAiVisibilityChecks(_env: Env) {
@@ -34,6 +76,20 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
   const dueConfigs =
     await AiVisibilityRepository.getDueConfigsWithOrganization(nowIso);
   if (dueConfigs.length === 0) return;
+
+  // Fail closed: an unreadable count starts no paid run. Caught here, not
+  // thrown, so the Sam loop scheduler after this one still runs.
+  let runBudget = 0;
+  try {
+    runBudget =
+      AI_VISIBILITY_DAILY_RUN_CAP -
+      (await countAiVisibilityRunsSince(dayAgoIso()));
+  } catch (error) {
+    console.error(
+      "[cron] AI visibility daily run count unreadable; starting no runs",
+      error,
+    );
+  }
 
   const isHosted = await isHostedServerAuthMode();
   const paidPlanChecks = new Map<string, Promise<boolean>>();
@@ -54,6 +110,8 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
   let alreadyRunning = 0;
   let planCheckErrors = 0;
   let runErrors = 0;
+  let runsAttempted = 0;
+  let stoppedByRunCap = false;
 
   for (const config of dueConfigs) {
     try {
@@ -121,6 +179,12 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
         continue;
       }
 
+      // Unclaimed configs stay due and run once the rolling day frees room.
+      if (runsAttempted >= runBudget) {
+        stoppedByRunCap = true;
+        break;
+      }
+
       const claimed = await AiVisibilityRepository.claimDueConfig({
         configId: config.id,
         projectId: config.projectId,
@@ -128,6 +192,7 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
         nextRunAt,
       });
       if (!claimed) continue;
+      runsAttempted++;
 
       let result;
       try {
@@ -145,14 +210,14 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
         });
       } catch (err) {
         runErrors++;
-        // Retry in one hour instead of waiting a full weekly/monthly interval.
-        // CAS on the value we claimed to, like every other scheduler write, so
-        // a concurrent schedule change is never clobbered.
+        // Retry early (capped) instead of waiting a full weekly/monthly
+        // interval. CAS on the value we claimed to, like every other scheduler
+        // write, so a concurrent schedule change is never clobbered.
         await AiVisibilityRepository.claimDueConfig({
           configId: config.id,
           projectId: config.projectId,
           observedNextRunAt: nextRunAt,
-          nextRunAt: scheduleRetryAfterFailure(),
+          nextRunAt: await nextRunAfterFailure(config.id, nextRunAt),
         });
         console.error(
           `[cron] AI visibility check failed for config ${config.id}:`,
@@ -169,7 +234,7 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
             configId: config.id,
             projectId: config.projectId,
             observedNextRunAt: nextRunAt,
-            nextRunAt: scheduleRetryAfterFailure(),
+            nextRunAt: await nextRunAfterFailure(config.id, nextRunAt),
           });
           continue;
         }
@@ -194,11 +259,16 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
   }
 
   const logSummary =
-    planCheckErrors + runErrors > 0 ? console.error : console.log;
+    planCheckErrors + runErrors > 0 || stoppedByRunCap
+      ? console.error
+      : console.log;
   logSummary({
     event: "ai_visibility_scheduler_summary",
     candidates: dueConfigs.length,
     started,
+    runsAttempted,
+    runBudget,
+    stoppedByRunCap,
     skippedFree,
     skippedNoPrompts,
     skippedOffWeek,

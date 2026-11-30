@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { NameBudget } from "@/server/features/ai-visibility/services/brandNameDecision";
 import { isFullSweepWeek } from "./aiVisibilitySweep";
 
 type DueConfigRow = {
@@ -14,14 +15,24 @@ type DueConfigRow = {
   organizationId: string;
 };
 
+type ClaimInput = {
+  configId: string;
+  projectId: string;
+  observedNextRunAt: string;
+  nextRunAt: string;
+};
+
 const mocks = vi.hoisted(() => ({
   getDueConfigsWithOrganization:
     vi.fn<(nowIso: string) => Promise<DueConfigRow[]>>(),
   getActivePromptsForConfig: vi.fn(),
-  claimDueConfig: vi.fn(),
+  claimDueConfig: vi.fn<(input: ClaimInput) => Promise<boolean>>(),
   updateConfig: vi.fn(),
+  countAiVisibilityRunsSince:
+    vi.fn<(sinceIso: string, configId?: string) => Promise<number>>(),
   runAiVisibilityCheck: vi.fn(),
-  runQueuedManualAiVisibilityChecks: vi.fn(),
+  runQueuedManualAiVisibilityChecks:
+    vi.fn<(budget: NameBudget) => Promise<void>>(),
   customerHasPaidPlan: vi.fn(),
   isHostedServerAuthMode: vi.fn(),
 }));
@@ -40,6 +51,10 @@ vi.mock(
       updateConfig: mocks.updateConfig,
     },
   }),
+);
+vi.mock(
+  "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts",
+  () => ({ countAiVisibilityRunsSince: mocks.countAiVisibilityRunsSince }),
 );
 vi.mock(
   "@/server/features/ai-visibility/services/aiVisibilityReconciler",
@@ -91,6 +106,7 @@ describe("runScheduledAiVisibilityChecks", () => {
     mocks.customerHasPaidPlan.mockResolvedValue(true);
     mocks.claimDueConfig.mockResolvedValue(true);
     mocks.updateConfig.mockResolvedValue(undefined);
+    mocks.countAiVisibilityRunsSince.mockResolvedValue(0);
     mocks.runAiVisibilityCheck.mockResolvedValue({ ok: true, runId: "run_1" });
     mocks.getActivePromptsForConfig.mockResolvedValue([
       { id: "prompt_1", prompt: "best tools" },
@@ -143,6 +159,76 @@ describe("runScheduledAiVisibilityChecks", () => {
         configId: "config_1",
         projectId: "project_1",
         nextRunAt: "2026-02-01T13:00:00.000Z",
+      }),
+    );
+    vi.useRealTimers();
+  });
+
+  it("starts no paid run once the estate used its daily run cap", async () => {
+    const logError = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([dueConfig()]);
+    mocks.countAiVisibilityRunsSince.mockResolvedValue(100);
+
+    await runTick();
+
+    // Never claimed, so the config stays due for when the day frees room.
+    expect(mocks.runAiVisibilityCheck).not.toHaveBeenCalled();
+    expect(mocks.claimDueConfig).not.toHaveBeenCalled();
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_visibility_scheduler_summary",
+        stoppedByRunCap: true,
+      }),
+    );
+  });
+
+  it("stops starting runs mid-tick when the daily budget runs out", async () => {
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([
+      dueConfig(),
+      dueConfig({ id: "config_2", projectId: "project_2" }),
+    ]);
+    mocks.countAiVisibilityRunsSince.mockResolvedValue(99);
+
+    await runTick();
+
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(1);
+    expect(mocks.claimDueConfig).toHaveBeenCalledTimes(1);
+    expect(mocks.claimDueConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ configId: "config_1" }),
+    );
+  });
+
+  it("fails closed, without throwing, when the daily run count is unreadable", async () => {
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([dueConfig()]);
+    mocks.countAiVisibilityRunsSince.mockRejectedValue(
+      new Error("D1 unavailable"),
+    );
+
+    // Resolving matters: the Sam loop scheduler runs after this one.
+    await expect(runTick()).resolves.toBeUndefined();
+    expect(mocks.runAiVisibilityCheck).not.toHaveBeenCalled();
+    expect(mocks.claimDueConfig).not.toHaveBeenCalled();
+  });
+
+  it("keeps the regular slot when a failed config's run history is unreadable", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-01T12:00:00.000Z"));
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([dueConfig()]);
+    mocks.countAiVisibilityRunsSince.mockImplementation(
+      async (_sinceIso, configId) => {
+        if (configId) throw new Error("D1 unavailable");
+        return 0;
+      },
+    );
+    mocks.runAiVisibilityCheck.mockRejectedValue(new Error("upstream failed"));
+
+    await runTick();
+
+    // The weekly slot after 2026-01-01 that follows now; no early retry.
+    expect(mocks.claimDueConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        observedNextRunAt: "2026-02-05T00:00:00.000Z",
+        nextRunAt: "2026-02-05T00:00:00.000Z",
       }),
     );
     vi.useRealTimers();
@@ -283,7 +369,7 @@ describe("manual queue shares the scheduled tick", () => {
     expect(mocks.runAiVisibilityCheck).toHaveBeenLastCalledWith(
       expect.objectContaining({ nameBudget: budget }),
     );
-    expect(budget.spentUsd).toBe(0.001);
+    expect(budget?.spentUsd).toBe(0.001);
   });
   it("a manual queue error does not suppress due scheduled work", async () => {
     mocks.isHostedServerAuthMode.mockResolvedValue(false);
@@ -298,5 +384,77 @@ describe("manual queue shares the scheduled tick", () => {
     );
     await runTick();
     expect(mocks.runAiVisibilityCheck).toHaveBeenCalled();
+  });
+});
+
+describe("a config that spends and then fails, over simulated days", () => {
+  let nextRunAt: string;
+  let runsCreatedAt: string[];
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-01T00:00:00.000Z"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    nextRunAt = "2026-02-01T00:00:00.000Z";
+    runsCreatedAt = [];
+    mocks.isHostedServerAuthMode.mockResolvedValue(false);
+    mocks.getActivePromptsForConfig.mockResolvedValue([
+      { id: "p", prompt: "test" },
+    ]);
+    // A one-config table: due while next_run_at <= now, claims are CAS.
+    mocks.getDueConfigsWithOrganization.mockImplementation(async (nowIso) =>
+      nextRunAt <= nowIso ? [dueConfig({ nextRunAt })] : [],
+    );
+    mocks.claimDueConfig.mockImplementation(async (input) => {
+      if (input.observedNextRunAt !== nextRunAt) return false;
+      nextRunAt = input.nextRunAt;
+      return true;
+    });
+    // One config, so the estate count and the config count agree.
+    mocks.countAiVisibilityRunsSince.mockImplementation(
+      async (sinceIso) =>
+        runsCreatedAt.filter((createdAt) => createdAt >= sinceIso).length,
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Every 5 minutes, like the cron.
+  async function tickUntil(endIso: string) {
+    while (Date.now() < Date.parse(endIso)) {
+      await runTick();
+      vi.advanceTimersByTime(5 * 60 * 1000);
+    }
+  }
+
+  it("is attempted 3 times a day, not 24, then waits for its weekly slot", async () => {
+    // Like beginAiVisibilityRun: the run row exists before the paid work.
+    mocks.runAiVisibilityCheck.mockImplementation(async () => {
+      runsCreatedAt.push(new Date().toISOString());
+      throw new Error("spent, then the result write failed");
+    });
+
+    await tickUntil("2026-02-02T00:00:00.000Z");
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(3);
+
+    await tickUntil("2026-02-08T00:00:00.000Z");
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(3);
+
+    // The next weekly slot (00:00 + 3 h of retries) gets the same 3 attempts.
+    await tickUntil("2026-02-09T00:00:00.000Z");
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(6);
+  });
+
+  it("gets the same cap when paid results are discarded as reclaimed", async () => {
+    mocks.runAiVisibilityCheck.mockImplementation(async () => {
+      runsCreatedAt.push(new Date().toISOString());
+      return { ok: true, runId: "run", outcome: "reclaimed" };
+    });
+
+    await tickUntil("2026-02-02T00:00:00.000Z");
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(3);
   });
 });
