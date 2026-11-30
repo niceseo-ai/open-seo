@@ -6,6 +6,8 @@ export { GscApiError, GscTokenError } from "./gscErrors";
 
 const GSC_API_BASE = "https://www.googleapis.com/webmasters/v3";
 const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
+/** A hung Google endpoint must not stall MCP tools, score exports or crons. */
+const GSC_REQUEST_TIMEOUT_MS = 30_000;
 
 /** A GSC REST call returned a non-2xx status. `status` drives user-facing messaging. */
 export type GscSite = {
@@ -118,14 +120,27 @@ export function createGscClient(opts: {
   ): Promise<T> {
     const token = await getToken();
     const hasBody = init?.body !== undefined;
-    const response = await fetch(url, {
-      method: init?.method ?? "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(hasBody ? { "Content-Type": "application/json" } : {}),
-      },
-      body: hasBody ? JSON.stringify(init?.body) : undefined,
-    });
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: init?.method ?? "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(hasBody ? { "Content-Type": "application/json" } : {}),
+        },
+        body: hasBody ? JSON.stringify(init?.body) : undefined,
+        signal: AbortSignal.timeout(GSC_REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      // Status 0 = no HTTP response (same convention as the GA4 clients).
+      if (error instanceof Error && error.name === "TimeoutError") {
+        throw new GscApiError(
+          0,
+          "Search Console did not respond in time. Retry shortly.",
+        );
+      }
+      throw error;
+    }
     if (!response.ok) {
       const body = await response.text().catch(() => "");
       throw new GscApiError(

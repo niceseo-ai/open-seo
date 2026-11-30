@@ -1,4 +1,5 @@
 import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
+import { SafeExternalLink } from "@/client/components/SafeExternalLink";
 import { ExportToSheetsButton } from "@/client/components/table/ExportToSheetsButton";
 import type { SerpResultItem } from "@/types/keywords";
 
@@ -87,16 +88,15 @@ function SerpAnalysisTable({ items }: { items: SerpResultItem[] }) {
               </td>
               <td className="min-w-0 max-w-0">
                 <div className="flex flex-col gap-0.5">
-                  <a
-                    href={item.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                  <SafeExternalLink
+                    url={item.url}
+                    label={item.title || item.url}
                     className="font-medium text-primary hover:underline truncate flex items-center gap-1"
                     title={item.title}
                   >
                     {item.title || item.url}
                     <ExternalLink className="size-3 shrink-0 opacity-40" />
-                  </a>
+                  </SafeExternalLink>
                   <span className="text-xs text-base-content/40 truncate">
                     {item.domain}
                   </span>

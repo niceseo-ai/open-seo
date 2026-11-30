@@ -6,6 +6,7 @@ import {
   Globe,
   XCircle,
 } from "lucide-react";
+import { SafeExternalLink } from "@/client/components/SafeExternalLink";
 import { MarkdownAnswer } from "@/client/features/ai-search/components/MarkdownAnswer";
 import {
   formatModelLabel,
@@ -131,32 +132,32 @@ function CitationsList({
         Cited sources ({citations.length})
       </p>
       <ul className="space-y-1.5">
-        {visible.map((citation, index) => (
-          <li
-            key={`${citation.url}-${index}`}
-            className="flex items-start gap-2 text-sm"
-          >
-            <span className="mt-1 size-1 shrink-0 rounded-full bg-base-content/30" />
-            <a
-              href={citation.url}
-              target="_blank"
-              rel="noreferrer"
-              className={`link inline-flex items-start gap-1 ${
-                citation.matchedBrand ? "link-primary font-medium" : ""
-              }`}
+        {visible.map((citation, index) => {
+          const label = citation.title || formatUrlForDisplay(citation.url);
+          return (
+            <li
+              key={`${citation.url}-${index}`}
+              className="flex items-start gap-2 text-sm"
             >
-              <span className="break-all">
-                {citation.title || formatUrlForDisplay(citation.url)}
-              </span>
-              <ExternalLink className="mt-1 size-3 shrink-0" />
-            </a>
-            {citation.matchedBrand && highlightBrand ? (
-              <span className="badge badge-primary badge-xs">
-                {highlightBrand}
-              </span>
-            ) : null}
-          </li>
-        ))}
+              <span className="mt-1 size-1 shrink-0 rounded-full bg-base-content/30" />
+              <SafeExternalLink
+                url={citation.url}
+                label={label}
+                className={`link inline-flex items-start gap-1 ${
+                  citation.matchedBrand ? "link-primary font-medium" : ""
+                }`}
+              >
+                <span className="break-all">{label}</span>
+                <ExternalLink className="mt-1 size-3 shrink-0" />
+              </SafeExternalLink>
+              {citation.matchedBrand && highlightBrand ? (
+                <span className="badge badge-primary badge-xs">
+                  {highlightBrand}
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
       {citations.length > 3 ? (
         <button

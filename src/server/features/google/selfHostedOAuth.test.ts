@@ -190,6 +190,43 @@ describe("self-hosted Google OAuth providers", () => {
     },
   );
 
+  it("aborts a hung token exchange with a bounded timeout and persists nothing", async () => {
+    const state = await authorizationState(GA4_INTEGRATION);
+    const controller = new AbortController();
+    const timeoutSpy = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValue(controller.signal);
+    mocks.fetch.mockImplementation(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(init.signal?.reason),
+            { once: true },
+          );
+        }),
+    );
+
+    const pending = handleSelfHostedGoogleOAuthCallback({
+      integration: GA4_INTEGRATION,
+      request: callbackRequest(GA4_INTEGRATION, state, { code: "code-1" }),
+      user,
+      publicOrigin,
+    });
+    const outcome = pending.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
+    controller.abort(new DOMException("timed out", "TimeoutError"));
+
+    await expect(outcome).resolves.toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+    });
+    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect(mocks.insertValues).not.toHaveBeenCalled();
+  });
+
   it("handles a provider denial without exchanging or persisting credentials", async () => {
     const state = await authorizationState(GA4_INTEGRATION);
     const response = await handleSelfHostedGoogleOAuthCallback({

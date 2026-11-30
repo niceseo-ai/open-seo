@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppError } from "@/server/lib/errors";
 import {
+  createCrawlHostGuard,
+  hostnameResolvesToBlockedAddress,
+  isBlockedIpAddress,
+  isCrawlableUrl,
   normalizeAndValidateStartUrl,
   resolveStartUrlRedirects,
 } from "@/server/lib/audit/url-policy";
@@ -132,5 +136,237 @@ describe("resolveStartUrlRedirects", () => {
     ).rejects.toMatchObject({
       code: "CRAWL_TARGET_BLOCKED",
     } satisfies Partial<AppError>);
+  });
+});
+
+describe("isBlockedIpAddress", () => {
+  it.each([
+    ["loopback", "127.0.0.1"],
+    ["loopback /8", "127.255.255.254"],
+    ["10/8", "10.0.0.5"],
+    ["172.16/12 low", "172.16.0.1"],
+    ["172.16/12 high", "172.31.255.255"],
+    ["192.168/16", "192.168.1.1"],
+    ["link-local / cloud metadata", "169.254.169.254"],
+    ["CGNAT low", "100.64.0.1"],
+    ["CGNAT high", "100.127.255.255"],
+    ["this-network", "0.0.0.0"],
+    ["multicast/reserved", "240.0.0.1"],
+    ["IPv6 loopback", "::1"],
+    ["IPv6 unspecified", "::"],
+    ["IPv6 link-local", "fe80::1"],
+    ["IPv6 link-local top", "febf::1"],
+    ["IPv6 unique-local fc", "fc00::1"],
+    ["IPv6 unique-local fd", "fd12:3456::1"],
+    ["IPv6 multicast", "ff02::1"],
+    ["IPv4-mapped dotted", "::ffff:10.0.0.5"],
+    ["IPv4-mapped hex", "::ffff:a00:5"],
+    ["IPv4-mapped metadata", "::ffff:169.254.169.254"],
+    ["IPv4-mapped fully expanded", "0:0:0:0:0:ffff:a00:5"],
+    ["IPv4-mapped loopback", "::ffff:7f00:1"],
+    ["IPv4-compatible", "::10.0.0.5"],
+    ["NAT64 of a private v4", "64:ff9b::a00:5"],
+    ["6to4 of a private v4", "2002:a00:5::1"],
+    ["malformed IPv6 fails safe", "zz::1"],
+  ])("blocks %s (%s)", (_name, address) => {
+    expect(isBlockedIpAddress(address)).toBe(true);
+  });
+
+  it.each([
+    ["Google DNS", "8.8.8.8"],
+    ["Cloudflare DNS", "1.1.1.1"],
+    ["just below 172.16/12", "172.15.255.255"],
+    ["just above 172.16/12", "172.32.0.1"],
+    ["just below CGNAT", "100.63.255.255"],
+    ["just above CGNAT", "100.128.0.1"],
+    ["public IPv6", "2606:4700:4700::1111"],
+    ["IPv4-mapped public", "::ffff:8.8.8.8"],
+    ["NAT64 of a public v4", "64:ff9b::808:808"],
+    ["6to4 of a public v4", "2002:808:808::1"],
+  ])("allows %s (%s)", (_name, address) => {
+    expect(isBlockedIpAddress(address)).toBe(false);
+  });
+});
+
+describe("hostnameResolvesToBlockedAddress", () => {
+  it("blocks a public hostname that resolves to a private address", async () => {
+    const resolve = vi.fn().mockResolvedValue(["10.0.0.5"]);
+    await expect(
+      hostnameResolvesToBlockedAddress("a.attacker.example", resolve),
+    ).resolves.toBe(true);
+    expect(resolve).toHaveBeenCalledWith("a.attacker.example");
+  });
+
+  it("blocks when any one answer is private (mixed public + metadata)", async () => {
+    const resolve = vi
+      .fn()
+      .mockResolvedValue(["93.184.216.34", "169.254.169.254"]);
+    await expect(
+      hostnameResolvesToBlockedAddress("rebind.example", resolve),
+    ).resolves.toBe(true);
+  });
+
+  it("blocks a hostname that resolves to an IPv4-mapped IPv6 private address", async () => {
+    const resolve = vi.fn().mockResolvedValue(["::ffff:10.0.0.5"]);
+    await expect(
+      hostnameResolvesToBlockedAddress("mapped.example", resolve),
+    ).resolves.toBe(true);
+  });
+
+  it("allows a hostname that resolves only to public addresses", async () => {
+    const resolve = vi
+      .fn()
+      .mockResolvedValue(["93.184.216.34", "2606:2800:220:1::248"]);
+    await expect(
+      hostnameResolvesToBlockedAddress("example.com", resolve),
+    ).resolves.toBe(false);
+  });
+
+  it("fails open when the resolver errors or returns nothing (documented)", async () => {
+    await expect(
+      hostnameResolvesToBlockedAddress(
+        "down.example",
+        vi.fn().mockRejectedValue(new Error("doh down")),
+      ),
+    ).resolves.toBe(false);
+    await expect(
+      hostnameResolvesToBlockedAddress(
+        "nx.example",
+        vi.fn().mockResolvedValue([]),
+      ),
+    ).resolves.toBe(false);
+  });
+
+  it("does not resolve IP literals", async () => {
+    const resolve = vi.fn();
+    await expect(
+      hostnameResolvesToBlockedAddress("10.0.0.5", resolve),
+    ).resolves.toBe(false);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+});
+
+const dohAnswer = (type: number, data: string) =>
+  new Response(JSON.stringify({ Status: 0, Answer: [{ type, data }] }), {
+    status: 200,
+  });
+
+describe("default DoH resolver", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** A answers; AAAA fails (timeout/SERVFAIL). */
+  function stubAOnly(aData: string) {
+    vi.mocked(fetch).mockImplementation((input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("type=AAAA"))
+        return Promise.reject(new Error("timeout"));
+      return Promise.resolve(dohAnswer(1, aData));
+    });
+  }
+
+  it("still blocks a private A record when the AAAA lookup fails", async () => {
+    stubAOnly("10.0.0.5");
+    await expect(
+      normalizeAndValidateStartUrl("https://a.attacker.example/"),
+    ).rejects.toMatchObject({
+      code: "CRAWL_TARGET_BLOCKED",
+    } satisfies Partial<AppError>);
+  });
+
+  it("allows a public A record when the AAAA lookup fails", async () => {
+    stubAOnly("93.184.216.34");
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).resolves.toBe("https://example.com/");
+  });
+
+  it("blocks a private AAAA (IPv4-mapped) answer", async () => {
+    vi.mocked(fetch).mockImplementation((input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      return Promise.resolve(
+        url.includes("type=AAAA")
+          ? dohAnswer(28, "::ffff:a00:5")
+          : new Response(JSON.stringify({ Status: 0, Answer: [] }), {
+              status: 200,
+            }),
+      );
+    });
+    await expect(
+      normalizeAndValidateStartUrl("https://mapped.attacker.example/"),
+    ).rejects.toMatchObject({ code: "CRAWL_TARGET_BLOCKED" });
+  });
+});
+
+describe("createCrawlHostGuard", () => {
+  it("blocks a link host that resolves to a private address", async () => {
+    const resolve = vi.fn().mockResolvedValue(["10.0.0.5"]);
+    const allowed = createCrawlHostGuard(resolve);
+    await expect(allowed("https://a.attacker.example/page")).resolves.toBe(
+      false,
+    );
+  });
+
+  it("allows a host that resolves to a public address", async () => {
+    const allowed = createCrawlHostGuard(
+      vi.fn().mockResolvedValue(["93.184.216.34"]),
+    );
+    await expect(allowed("https://example.com/page")).resolves.toBe(true);
+  });
+
+  it("looks a host up once and reuses the verdict across URLs", async () => {
+    const resolve = vi.fn().mockResolvedValue(["93.184.216.34"]);
+    const allowed = createCrawlHostGuard(resolve);
+    await Promise.all([
+      allowed("https://example.com/a"),
+      allowed("https://example.com/b"),
+      allowed("https://EXAMPLE.com/c"),
+    ]);
+    await allowed("https://example.com/d");
+    expect(resolve).toHaveBeenCalledTimes(1);
+    await allowed("https://www.example.com/");
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects private and metadata IP literals without a lookup", async () => {
+    const resolve = vi.fn();
+    const allowed = createCrawlHostGuard(resolve);
+    await expect(allowed("http://10.0.0.5/")).resolves.toBe(false);
+    await expect(
+      allowed("http://169.254.169.254/latest/meta-data"),
+    ).resolves.toBe(false);
+    await expect(allowed("http://[::ffff:10.0.0.5]/")).resolves.toBe(false);
+    await expect(allowed("http://[fd00::1]/")).resolves.toBe(false);
+    await expect(allowed("http://localhost/")).resolves.toBe(false);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("allows a public IP literal without a lookup", async () => {
+    const resolve = vi.fn();
+    await expect(
+      createCrawlHostGuard(resolve)("http://93.184.216.34/"),
+    ).resolves.toBe(true);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("fails open on resolver errors but rejects unparseable URLs", async () => {
+    const allowed = createCrawlHostGuard(
+      vi.fn().mockRejectedValue(new Error("down")),
+    );
+    await expect(allowed("https://example.com/")).resolves.toBe(true);
+    await expect(allowed("not a url")).resolves.toBe(false);
+  });
+});
+
+describe("isCrawlableUrl", () => {
+  it("stays synchronous: blocks IPv4-mapped and hex-form private literals", () => {
+    expect(isCrawlableUrl("http://[::ffff:7f00:1]/")).toBe(false);
+    expect(isCrawlableUrl("http://[64:ff9b::a00:5]/")).toBe(false);
+    expect(isCrawlableUrl("javascript:alert(1)")).toBe(false);
+    expect(isCrawlableUrl("https://example.com/")).toBe(true);
   });
 });

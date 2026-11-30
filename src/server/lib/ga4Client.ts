@@ -16,6 +16,8 @@ const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 const GA4_DATA_API_BASE = "https://analyticsdata.googleapis.com/v1beta";
 const MAX_ACCOUNT_SUMMARY_PAGES = 100;
 const MAX_ERROR_BODY_LENGTH = 8_000;
+/** A hung Google endpoint must not stall MCP tools, score exports or crons. */
+const GA4_REQUEST_TIMEOUT_MS = 30_000;
 const propertyIdSchema = z.string().regex(/^properties\/\d+$/);
 const dataStreamNameSchema = z
   .string()
@@ -183,6 +185,7 @@ export function createGa4AdminClient(opts: {
     try {
       response = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(GA4_REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
       if (isAbortError(error)) throw error;
@@ -434,6 +437,7 @@ export function createGa4DataClient(opts: {
             "Content-Type": "application/json",
           },
           body: JSON.stringify(request),
+          signal: AbortSignal.timeout(GA4_REQUEST_TIMEOUT_MS),
         });
       } catch (error) {
         if (isAbortError(error)) throw error;

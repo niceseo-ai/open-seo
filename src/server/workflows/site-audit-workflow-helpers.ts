@@ -55,14 +55,36 @@ function parseLinkHeaderCanonical(
   return null;
 }
 
+/**
+ * `isHostAllowed` is the fetch-time SSRF guard (createCrawlHostGuard): every
+ * URL source (start URL, sitemap, links, redirects) funnels through here, so
+ * this is the one place that sees a public name that now resolves to a
+ * private address (including DNS rebinding after the start-URL check).
+ */
 export async function crawlPage(
   url: string,
   crawlDepth: number | null,
   inSitemap: boolean,
+  isHostAllowed: (url: string) => Promise<boolean>,
 ): Promise<CrawledPageResult> {
   const startTime = Date.now();
 
   try {
+    if (!(await isHostAllowed(url))) {
+      console.warn(`Skipping ${url}: host resolves to a non-public address`);
+      return emptyPageResult({
+        url,
+        statusCode: 0,
+        fetchClass: "error",
+        redirectUrl: null,
+        responseTimeMs: Date.now() - startTime,
+        xRobotsTag: null,
+        headerCanonicalUrl: null,
+        crawlDepth,
+        inSitemap,
+      });
+    }
+
     // Manual redirect handling: each hop is recorded as its own page row and
     // its target is enqueued by the frontier, so redirect chains and loops are
     // detectable from the recorded rows. Trailing-slash redirects (/docs ->
