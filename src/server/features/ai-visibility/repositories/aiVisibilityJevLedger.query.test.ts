@@ -147,4 +147,57 @@ describe("weekly Jev spend ledger", () => {
     await expect(reserve("ended", 0.01)).resolves.toBe(false);
     expect((await stored("ended")).usd).toBe(0.01);
   });
+
+  it.each([
+    ["a nonnumeric string", '{"jevSpendUsd":"unreadable"}'],
+    ["a numeric string", '{"jevSpendUsd":"0.01"}'],
+    ["a negative number", '{"jevSpendUsd":-5}'],
+    ["Infinity", '{"jevSpendUsd":1e999}'],
+    ["an object", '{"jevSpendUsd":{"usd":0.01}}'],
+    ["an array", '{"jevSpendUsd":[0.01]}'],
+    ["a boolean", '{"jevSpendUsd":true}'],
+    ["invalid JSON", '{"jevSpendUsd":'],
+  ])(
+    "refuses to reserve while an in-window run records %s as spend",
+    async (_label, detail) => {
+      await insertRun("broken", "failed", "2026-11-26T00:00:00.000Z", detail);
+      await insertRun("me", "running", "2026-11-28T00:00:00.000Z", null);
+      await expect(reserve("me", 0.01)).resolves.toBe(false);
+      expect((await stored("me")).detail).toBe("");
+    },
+  );
+
+  it("still reserves past a corrupt run that is outside the window", async () => {
+    await insertRun(
+      "old",
+      "failed",
+      "2026-11-01T00:00:00.000Z",
+      '{"jevSpendUsd":"unreadable"}',
+    );
+    await insertRun("me", "running", "2026-11-28T00:00:00.000Z", null);
+    await expect(reserve("me", 0.01)).resolves.toBe(true);
+  });
+
+  it("keeps a run's own unreadable spend instead of overwriting it", async () => {
+    const corrupt = '{"jevSpendUsd":"unreadable"}';
+    await insertRun("me", "running", "2026-11-28T00:00:00.000Z", corrupt);
+    await expect(addRunJevSpend({ runId: "me", usd: 0.005 })).resolves.toBe(
+      false,
+    );
+    expect((await stored("me")).detail).toBe(corrupt);
+  });
+
+  it("reads legacy runs with no detail, no spend key or a null spend as zero", async () => {
+    await insertRun("no_detail", "completed", "2026-11-25T00:00:00.000Z", null);
+    await insertRun("empty", "completed", "2026-11-25T00:00:01.000Z", "{}");
+    await insertRun(
+      "null_spend",
+      "failed",
+      "2026-11-25T00:00:02.000Z",
+      '{"jevSpendUsd":null}',
+    );
+    await insertRun("me", "running", "2026-11-28T00:00:00.000Z", QUEUED);
+    await expect(reserve("me", 0.1)).resolves.toBe(true);
+    expect((await stored("me")).usd).toBeCloseTo(0.1, 12);
+  });
 });

@@ -35,13 +35,17 @@ export async function askJevNamed(
   const answers = isRecord(record.answers) ? record.answers : {};
   const named = isRecord(answers.named) ? answers.named : {};
   const usage = isRecord(record.usage) ? record.usage : {};
-  const p = named.noul;
-  if (typeof p !== "number" || !Number.isFinite(p)) {
-    throw new Error("jev_missing_probability");
-  }
+  const cost = usage.cost;
   const costUsd =
-    typeof usage.cost === "number" && usage.cost >= 0 ? usage.cost : 0;
-  return { p, costUsd };
+    typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : 0;
+  // A reply with no usable probability may still have been billed: hand back
+  // its reported cost so the caller settles it, and a null p so it stays
+  // undecided.
+  const p = named.noul;
+  return {
+    p: typeof p === "number" && Number.isFinite(p) ? p : null,
+    costUsd,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

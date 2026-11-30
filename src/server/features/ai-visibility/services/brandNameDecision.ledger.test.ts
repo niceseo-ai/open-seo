@@ -77,7 +77,7 @@ describe("gradeAnswerName Jev ledger", () => {
   it("keeps the estimate charged when the call throws after it may have billed", async () => {
     const { state, ledger } = memoryLedger(WEEKLY_JEV_CAP_USD);
     await grade(async () => {
-      throw new Error("jev_missing_probability");
+      throw new Error("jev_http_502");
     }, ledger);
     expect(state.recordedUsd).toBe(ESTIMATE);
   });
