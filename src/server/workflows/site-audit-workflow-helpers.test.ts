@@ -138,4 +138,87 @@ describe("badseo run-audit harness host guard", () => {
     await expect(guard("http://169.254.169.254/")).resolves.toBe(false);
     await expect(guard("http://localhost:9999/")).resolves.toBe(false);
   });
+
+  it("rejects www., scheme-changed, port-changed and invalid URLs (strict origin)", async () => {
+    for (const target of ["http://example.com", "http://127.0.0.1:8787"]) {
+      const guard = harnessHostGuard(target);
+      const host = new URL(target).host;
+      const hostname = new URL(target).hostname;
+      await expect(guard(`${target}/page`)).resolves.toBe(true);
+      await expect(guard(`http://www.${host}/`)).resolves.toBe(false);
+      await expect(guard(`https://${host}/`)).resolves.toBe(false);
+      await expect(guard(`http://${hostname}:8080/`)).resolves.toBe(false);
+      await expect(guard("not a url")).resolves.toBe(false);
+      await expect(guard(`ftp://${host}/`)).resolves.toBe(false);
+    }
+  });
+});
+
+describe("badseo run-audit harness never crawls origin aliases", () => {
+  const origin = "http://example.com";
+  const aliases = [
+    "http://www.example.com/",
+    "https://example.com/",
+    "http://example.com:8080/",
+  ];
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.origin !== origin) {
+          return Promise.reject(new Error(`off-origin fetch: ${url.href}`));
+        }
+        switch (url.pathname) {
+          case "/robots.txt":
+            return Promise.resolve(
+              new Response(`User-agent: *\nSitemap: ${origin}/sitemap.xml`, {
+                status: 200,
+              }),
+            );
+          case "/sitemap.xml":
+            return Promise.resolve(
+              new Response(
+                `<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${[
+                  `${origin}/from-sitemap`,
+                  ...aliases.map((a) => `${a}sitemap-alias`),
+                ]
+                  .map((u) => `<url><loc>${u}</loc></url>`)
+                  .join("")}</urlset>`,
+                { status: 200, headers: { "content-type": "application/xml" } },
+              ),
+            );
+          case "/":
+            return Promise.resolve(
+              html(
+                [`/about`, ...aliases.map((a) => `${a}link-alias`)]
+                  .map((u) => `<a href="${u}">x</a>`)
+                  .join(""),
+              ),
+            );
+          default:
+            return Promise.resolve(html("<p>page</p>"));
+        }
+      }),
+    );
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("crawls exact-origin links and sitemap pages, never www./scheme/port aliases", async () => {
+    const { pages, completed } = await crawl(origin);
+
+    expect(completed).toBe(true);
+    expect(pages.map((page) => page.url).toSorted()).toEqual([
+      `${origin}/`,
+      `${origin}/about`,
+      `${origin}/from-sitemap`,
+    ]);
+    const fetched = vi
+      .mocked(fetch)
+      .mock.calls.map(([input]) =>
+        String(input instanceof Request ? input.url : input),
+      );
+    expect(fetched.every((url) => new URL(url).origin === origin)).toBe(true);
+  });
 });

@@ -20,10 +20,7 @@ import {
   discoverUrls,
   parseRobotsTxt,
 } from "../../src/server/lib/audit/discovery";
-import {
-  normalizeUrl,
-  isSameOrigin,
-} from "../../src/server/lib/audit/url-utils";
+import { normalizeUrl } from "../../src/server/lib/audit/url-utils";
 import { runPageReporters } from "../../src/server/lib/audit/issues/page-reporters";
 import {
   findDuplicates,
@@ -66,11 +63,28 @@ interface CrawlEntry {
   depth: number | null;
 }
 
+/**
+ * Strict exact-origin check for the harness. Unlike isSameOrigin it does not
+ * alias www./non-www or allow http->https upgrades: the harness replaces the
+ * production SSRF fetcher, so any other origin could resolve somewhere else.
+ */
+function isHarnessOrigin(url: string, origin: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.origin === new URL(origin).origin
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** crawlPage host guard for the harness: only the target origin is fetched. */
 export function harnessHostGuard(
   origin: string,
 ): (url: string) => Promise<boolean> {
-  return async (url) => isSameOrigin(url, origin);
+  return async (url) => isHarnessOrigin(url, origin);
 }
 
 /**
@@ -103,7 +117,9 @@ export async function crawl(origin: string): Promise<{
   );
   const robots = parseRobotsTxt(origin, robotsText);
   const sitemapSet = new Set(
-    sitemapUrls.map((u) => normalizeUrl(u)).filter((u): u is string => !!u),
+    sitemapUrls
+      .map((u) => normalizeUrl(u))
+      .filter((u): u is string => !!u && isHarnessOrigin(u, origin)),
   );
 
   const visited = new Set<string>();
@@ -127,7 +143,7 @@ export async function crawl(origin: string): Promise<{
   const enqueue = (url: string, depth: number | null) => {
     const n = normalizeUrl(url);
     if (!n) return;
-    if (!isSameOrigin(n, origin)) return;
+    if (!isHarnessOrigin(n, origin)) return;
     if (visited.has(n) || queued.has(n)) return;
     if (!robots.isAllowed(n)) return;
     linkQueue.push({ url: n, depth });
