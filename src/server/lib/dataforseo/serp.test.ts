@@ -120,6 +120,39 @@ describe("rank check task queue", () => {
     ]);
   });
 
+  it("posts a billed batch once when DataForSEO answers HTTP 5xx", async () => {
+    // The provider may have accepted (and charged for) the batch before the
+    // 5xx. A replay would succeed here and bill the same batch a second time.
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+      .mockResolvedValue(
+        Response.json({
+          status_code: 20000,
+          tasks: [
+            {
+              id: "task-a",
+              status_code: 20100,
+              cost: 0.0006,
+              data: { tag: "kw-1:desktop" },
+            },
+          ],
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      postRankCheckTasks({
+        tasks: [{ keyword: "alpha", keywordId: "kw-1", device: "desktop" }],
+        locationCode: 2840,
+        languageCode: "en",
+        depth: 20,
+        targetDomain: "example.com",
+      }),
+    ).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("reports a queued task still in progress as pending", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       Response.json({
