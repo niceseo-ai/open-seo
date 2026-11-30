@@ -15,7 +15,11 @@ const {
   const listUsers = vi.fn();
   const listGrants = vi.fn();
   return {
-    mockEnv: {} as { AGENCY_SCORE_EXPORT_TOKEN?: string; AUTH_MODE?: string },
+    mockEnv: {} as {
+      AGENCY_SCORE_EXPORT_TOKEN?: string;
+      AGENCY_INTERNAL_WRITE_TOKEN?: string;
+      AUTH_MODE?: string;
+    },
     listMembers,
     listUsers,
     listGrants,
@@ -97,6 +101,7 @@ vi.mock("@/server/features/ga4/services/Ga4Service", () => ({
 import { handleGet, handlePost } from "./ga4";
 
 const TOKEN = "test-export-token";
+const WRITE_TOKEN = "test-write-token";
 const BASE = "http://localhost/api/internal/ga4";
 const ORG_ID = "shared-workspace";
 const PROJECT_ID = "project_1";
@@ -192,7 +197,9 @@ function post(
   });
 }
 
-const auth = { authorization: `Bearer ${TOKEN}` };
+const readAuth = { authorization: `Bearer ${TOKEN}` };
+// POSTs write or spend, so they carry the separate write token.
+const auth = { authorization: `Bearer ${WRITE_TOKEN}` };
 
 function expectNoWrite() {
   expect(setProperty).not.toHaveBeenCalled();
@@ -200,6 +207,7 @@ function expectNoWrite() {
 
 beforeEach(() => {
   mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+  mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = WRITE_TOKEN;
   delete mockEnv.AUTH_MODE;
   getProjectForOrganization.mockImplementation(
     async (_organizationId: string, projectId: string) => {
@@ -225,7 +233,7 @@ beforeEach(() => {
 describe("internal ga4 auth", () => {
   it("returns 503 agency_score_export_disabled when token unset", async () => {
     delete mockEnv.AGENCY_SCORE_EXPORT_TOKEN;
-    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: "agency_score_export_disabled" });
     expect(res.headers.get("cache-control")).toBe("no-store");
@@ -251,10 +259,17 @@ describe("internal ga4 auth", () => {
     expectNoWrite();
   });
 
+  it("returns 401 for the read-only export token on POST", async () => {
+    const res = await handlePost(post({ projectId: PROJECT_ID }, readAuth));
+    expect(res.status).toBe(401);
+    expect(getProjectForOrganization).not.toHaveBeenCalled();
+    expectNoWrite();
+  });
+
   it("refuses both verbs with 403 under AUTH_MODE=hosted", async () => {
     mockEnv.AUTH_MODE = "hosted";
 
-    const listed = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const listed = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(listed.status).toBe(403);
     expect(await listed.json()).toEqual({ error: "unsupported_auth_mode" });
 
@@ -269,7 +284,7 @@ describe("internal ga4 auth", () => {
     mockEnv.AUTH_MODE = "local_noauth";
     listUsers.mockResolvedValue([]);
 
-    const listed = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const listed = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(listed.status).toBe(200);
     expect(getProjectForOrganization).toHaveBeenCalledWith(
       "delegated-local-admin",
@@ -292,7 +307,7 @@ describe("internal ga4 auth", () => {
 
 describe("internal ga4 ownership", () => {
   it("returns 404 when projectId is not in the resolved org", async () => {
-    const listed = await handleGet(get("?projectId=other_project", auth));
+    const listed = await handleGet(get("?projectId=other_project", readAuth));
     expect(listed.status).toBe(404);
     expect(await listed.json()).toEqual({ error: "project_not_found" });
 
@@ -308,14 +323,14 @@ describe("internal ga4 ownership", () => {
 
 describe("internal ga4 handleGet", () => {
   it("returns 400 invalid_query when projectId is missing", async () => {
-    const res = await handleGet(get("", auth));
+    const res = await handleGet(get("", readAuth));
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "invalid_query" });
     expect(getProjectForOrganization).not.toHaveBeenCalled();
   });
 
   it("returns connected false when unmapped", async () => {
-    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(await res.json()).toEqual({
@@ -331,7 +346,7 @@ describe("internal ga4 handleGet", () => {
   it("returns the mapping when connected", async () => {
     getConnection.mockResolvedValue(CONNECTION);
 
-    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       projectId: PROJECT_ID,

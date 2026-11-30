@@ -39,8 +39,12 @@ declare namespace Cloudflare {
     // HMAC secret for the operator-only GDPR storage-erasure endpoint.
     GDPR_ERASURE_SECRET?: string;
 
-    // Bearer token for GET /api/internal/agency-score-inputs (Hermes machine export).
+    // Bearer token for the GET /api/internal/* exports (Hermes machine export).
     AGENCY_SCORE_EXPORT_TOKEN?: string;
+    // Separate bearer for the agency POST routes under /api/internal/*
+    // (writes and spend). Must differ from AGENCY_SCORE_EXPORT_TOKEN; unset
+    // disables them.
+    AGENCY_INTERNAL_WRITE_TOKEN?: string;
     // Optional override for the Sam loop daily run cap (1..1000; default 40).
     SAM_LOOP_DAILY_RUN_CAP?: string;
     SAM_LOOP_GROK_BOX?: string;

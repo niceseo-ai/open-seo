@@ -1,39 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { env } from "cloudflare:workers";
 import { AppError } from "@/server/lib/errors";
 import { getAgencyScoreInputsGlobal } from "@/server/features/agency/AgencyScoreInputsService";
-
-function timingSafeEqual(left: string, right: string): boolean {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  let difference = leftBytes.length ^ rightBytes.length;
-  const length = Math.max(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    difference |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
-  }
-  return difference === 0;
-}
-
-function extractBearer(request: Request): string | null {
-  const header = request.headers.get("authorization") ?? "";
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  return match?.[1]?.trim() || null;
-}
+import { requireInternalBearer } from "@/server/lib/internal-bearer";
 
 async function handleGet(request: Request): Promise<Response> {
-  const expected = (env as { AGENCY_SCORE_EXPORT_TOKEN?: string })
-    .AGENCY_SCORE_EXPORT_TOKEN?.trim();
-  if (!expected) {
-    return Response.json(
-      { error: "agency_score_export_disabled" },
-      { status: 503 },
-    );
-  }
-
-  const token = extractBearer(request);
-  if (!token || !timingSafeEqual(token, expected)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
-  }
+  const denied = requireInternalBearer(request, "read");
+  if (denied) return denied;
 
   const url = new URL(request.url);
   const domain = url.searchParams.get("domain")?.trim();

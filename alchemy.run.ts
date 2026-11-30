@@ -254,7 +254,8 @@ const resolveSelfHostAccess = (
       // Prefer the public custom domain as the primary Access hostname when set,
       // and keep workers.dev protected too so old bookmarks stay gated.
       // Path bypass on /api/internal lets Hermes through Access; the Worker
-      // still requires AGENCY_SCORE_EXPORT_TOKEN on those routes.
+      // still requires AGENCY_SCORE_EXPORT_TOKEN (GET) or
+      // AGENCY_INTERNAL_WRITE_TOKEN (POST) on those routes.
       // Service Auth on /mcp lets Grok Bot through Access; the Worker still
       // requires OpenSEO OAuth on MCP routes.
       const gate = yield* emailAccessGate({
@@ -345,6 +346,8 @@ const dataEnv = {
   OPENSEO_TELEMETRY_DISABLED: optionalVar("OPENSEO_TELEMETRY_DISABLED"),
   // Machine export for NiceSEO agency board + HomeGrown OTTO (Hermes bearer).
   AGENCY_SCORE_EXPORT_TOKEN: optionalSecret("AGENCY_SCORE_EXPORT_TOKEN"),
+  // Separate bearer for the agency POST routes (writes, crawls, paid loops).
+  AGENCY_INTERNAL_WRITE_TOKEN: optionalSecret("AGENCY_INTERNAL_WRITE_TOKEN"),
   // Sam loop daily run cap (scheduled + manual); unset keeps the code default.
   SAM_LOOP_DAILY_RUN_CAP: optionalVar("SAM_LOOP_DAILY_RUN_CAP"),
   SAM_LOOP_GROK_BOX: optionalVar("SAM_LOOP_GROK_BOX"),

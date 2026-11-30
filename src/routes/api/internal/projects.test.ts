@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockEnv, listProjects, createProject } = vi.hoisted(() => ({
-  mockEnv: {} as { AGENCY_SCORE_EXPORT_TOKEN?: string; AUTH_MODE?: string },
+  mockEnv: {} as {
+    AGENCY_SCORE_EXPORT_TOKEN?: string;
+    AGENCY_INTERNAL_WRITE_TOKEN?: string;
+    AUTH_MODE?: string;
+  },
   listProjects: vi.fn(),
   createProject: vi.fn(),
 }));
@@ -24,6 +28,7 @@ vi.mock("@/server/features/projects/services/ProjectService", () => ({
 import { handleGet, handlePost } from "./projects";
 
 const TOKEN = "test-export-token";
+const WRITE_TOKEN = "test-write-token";
 const BASE = "http://localhost/api/internal/projects";
 const ORG_ID = "shared-workspace";
 
@@ -56,10 +61,13 @@ function post(
   });
 }
 
-const auth = { authorization: `Bearer ${TOKEN}` };
+const readAuth = { authorization: `Bearer ${TOKEN}` };
+// POSTs write or spend, so they carry the separate write token.
+const auth = { authorization: `Bearer ${WRITE_TOKEN}` };
 
 beforeEach(() => {
   mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+  mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = WRITE_TOKEN;
   delete mockEnv.AUTH_MODE;
   store.length = 0;
   listProjects.mockImplementation(async () => [...store]);
@@ -89,13 +97,20 @@ describe("internal projects auth", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
-  it("returns 503 agency_score_export_disabled when token empty", async () => {
-    mockEnv.AGENCY_SCORE_EXPORT_TOKEN = "   ";
+  it("returns 503 agency_internal_write_disabled when the write token is empty", async () => {
+    mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = "   ";
     const res = await handlePost(post({ name: "Acme" }, auth));
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({
-      error: "agency_score_export_disabled",
+      error: "agency_internal_write_disabled",
     });
+    expect(createProject).not.toHaveBeenCalled();
+  });
+
+  it("returns 401 for the read-only export token on POST", async () => {
+    const res = await handlePost(post({ name: "Acme" }, readAuth));
+    expect(res.status).toBe(401);
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("returns 401 when bearer is missing", async () => {
@@ -116,7 +131,7 @@ describe("internal projects auth", () => {
 
 describe("internal projects handleGet", () => {
   it("returns an empty list when the organization has no projects", async () => {
-    const res = await handleGet(get("", auth));
+    const res = await handleGet(get("", readAuth));
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(await res.json()).toEqual({ projects: [] });
@@ -148,7 +163,7 @@ describe("internal projects handleGet", () => {
       },
     );
 
-    const res = await handleGet(get("?domain=example.com", auth));
+    const res = await handleGet(get("?domain=example.com", readAuth));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       projects: [
@@ -232,7 +247,7 @@ describe("internal projects handlePost", () => {
       languageCode: "en",
     });
 
-    const listed = await handleGet(get("?domain=example.com", auth));
+    const listed = await handleGet(get("?domain=example.com", readAuth));
     expect(listed.status).toBe(200);
     expect(await listed.json()).toEqual({
       projects: [
@@ -253,7 +268,7 @@ describe("auth-mode org scoping", () => {
     mockEnv.AUTH_MODE = "local_noauth";
     listProjects.mockResolvedValueOnce([]);
 
-    const response = await handleGet(get("", auth));
+    const response = await handleGet(get("", readAuth));
 
     expect(response.status).toBe(200);
     expect(listProjects).toHaveBeenCalledWith("delegated-local-admin");
@@ -262,7 +277,7 @@ describe("auth-mode org scoping", () => {
   it("refuses both verbs with 403 under AUTH_MODE=hosted", async () => {
     mockEnv.AUTH_MODE = "hosted";
 
-    const listed = await handleGet(get("", auth));
+    const listed = await handleGet(get("", readAuth));
     expect(listed.status).toBe(403);
     expect(await listed.json()).toEqual({ error: "unsupported_auth_mode" });
     expect(listProjects).not.toHaveBeenCalled();

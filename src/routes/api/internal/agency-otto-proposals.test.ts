@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "@/server/lib/errors";
 
 const { mockEnv, mocks } = vi.hoisted(() => ({
-  mockEnv: {} as { AGENCY_SCORE_EXPORT_TOKEN?: string },
+  mockEnv: {} as {
+    AGENCY_SCORE_EXPORT_TOKEN?: string;
+    AGENCY_INTERNAL_WRITE_TOKEN?: string;
+  },
   mocks: {
     resolveProjectByDomain: vi.fn(),
     enqueue: vi.fn(),
@@ -69,6 +72,7 @@ import { ProposalRejectionError } from "@/server/features/agency/ProposalRejecti
 import { handleGet, handlePost } from "./agency-otto-proposals";
 
 const TOKEN = "test-export-token";
+const WRITE_TOKEN = "test-write-token";
 
 describe("GET inventory_page (reporting only)", () => {
   beforeEach(() => {
@@ -129,7 +133,7 @@ function post(body: unknown): Request {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${TOKEN}`,
+      authorization: `Bearer ${WRITE_TOKEN}`,
     },
     body: JSON.stringify(body),
   });
@@ -138,6 +142,7 @@ function post(body: unknown): Request {
 describe("POST /api/internal/agency-otto-proposals (Hermes bearer path)", () => {
   beforeEach(() => {
     mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+    mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = WRITE_TOKEN;
     mocks.resolveProjectByDomain.mockReset();
     mocks.enqueue.mockReset();
     mocks.enqueue.mockImplementation(
@@ -212,6 +217,7 @@ describe("POST /api/internal/agency-otto-proposals (Hermes bearer path)", () => 
 describe("rejection route boundaries", () => {
   beforeEach(() => {
     mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+    mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = WRITE_TOKEN;
     mocks.reject.mockReset();
     mocks.rejections.mockReset();
   });
@@ -230,6 +236,21 @@ describe("rejection route boundaries", () => {
     ).toBe(401);
     expect(mocks.reject).not.toHaveBeenCalled();
     expect(mocks.rejections).not.toHaveBeenCalled();
+  });
+  it("refuses the read-only export token for every write action", async () => {
+    for (const body of [
+      { domain: "example.test", fixes: { title: "T" } },
+      { action: "mark_pulled", ids: ["prop_1"] },
+      { action: "reject", id: "prop_1" },
+    ]) {
+      const request = post(body);
+      request.headers.set("authorization", `Bearer ${TOKEN}`);
+      expect((await handlePost(request)).status).toBe(401);
+    }
+    expect(mocks.enqueue).not.toHaveBeenCalled();
+    expect(mocks.markPulled).not.toHaveBeenCalled();
+    expect(mocks.reject).not.toHaveBeenCalled();
+    expect(mocks.resolveProjectByDomain).not.toHaveBeenCalled();
   });
   it("unknown explicit actions never fall through into enqueue", async () => {
     for (const action of ["rejet", "enqueue", "", null, 3]) {

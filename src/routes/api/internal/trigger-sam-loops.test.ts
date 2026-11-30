@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockEnv, triggerSamLoopsForDomain } = vi.hoisted(() => ({
-  mockEnv: {} as { AGENCY_SCORE_EXPORT_TOKEN?: string },
+  mockEnv: {} as {
+    AGENCY_SCORE_EXPORT_TOKEN?: string;
+    AGENCY_INTERNAL_WRITE_TOKEN?: string;
+  },
   triggerSamLoopsForDomain: vi.fn(),
 }));
 
@@ -22,7 +25,9 @@ vi.mock("@/server/features/sam-loops/services/SamLoopService", () => ({
 
 import { handlePost } from "./trigger-sam-loops";
 
-const TOKEN = "test-export-token";
+// Every request here is a POST, so TOKEN is the write token.
+const TOKEN = "test-write-token";
+const EXPORT_TOKEN = "test-export-token";
 const BASE = "http://localhost/api/internal/trigger-sam-loops";
 
 function post(
@@ -41,7 +46,8 @@ function post(
 }
 
 beforeEach(() => {
-  mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+  mockEnv.AGENCY_SCORE_EXPORT_TOKEN = EXPORT_TOKEN;
+  mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = TOKEN;
   triggerSamLoopsForDomain.mockResolvedValue({
     ok: true,
     projectId: "project_niceseo",
@@ -60,15 +66,28 @@ beforeEach(() => {
 });
 
 describe("trigger-sam-loops handlePost", () => {
-  it("returns 503 when the export token is unset", async () => {
-    delete mockEnv.AGENCY_SCORE_EXPORT_TOKEN;
+  it("returns 503 when the write token is unset", async () => {
+    delete mockEnv.AGENCY_INTERNAL_WRITE_TOKEN;
     const res = await handlePost(
       post({ domain: "niceseo.ai" }, { authorization: `Bearer ${TOKEN}` }),
     );
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({
-      error: "agency_score_export_disabled",
+      error: "agency_internal_write_disabled",
     });
+    expect(triggerSamLoopsForDomain).not.toHaveBeenCalled();
+  });
+
+  it("returns 401 for the read-only export token and starts no paid loop", async () => {
+    const res = await handlePost(
+      post(
+        { domain: "niceseo.ai" },
+        { authorization: `Bearer ${EXPORT_TOKEN}` },
+      ),
+    );
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "unauthorized" });
+    expect(triggerSamLoopsForDomain).not.toHaveBeenCalled();
   });
 
   it("returns 401 when bearer is missing", async () => {
