@@ -10,11 +10,12 @@ const mocks = vi.hoisted(() => ({
   getProjectForOrganization: vi.fn(),
   getActivePromptsForConfig: vi.fn(),
   getCompletedRunsForConfig: vi.fn(),
-  sumJevSpendSince: vi.fn(),
+  addRunJevSpend: vi.fn<typeof AiVisibilityRepository.addRunJevSpend>(),
   updateRun: vi.fn(),
   updateRunIfInFlight:
     vi.fn<typeof AiVisibilityRepository.updateRunIfInFlight>(),
   updateConfig: vi.fn(),
+  failPendingRun: vi.fn(),
   beginAiVisibilityRun: vi.fn(),
   failRunIfActive: vi.fn(),
   getBrandLookup: vi.fn(),
@@ -43,10 +44,11 @@ vi.mock(
     AiVisibilityRepository: {
       getActivePromptsForConfig: mocks.getActivePromptsForConfig,
       getCompletedRunsForConfig: mocks.getCompletedRunsForConfig,
-      sumJevSpendSince: mocks.sumJevSpendSince,
+      addRunJevSpend: mocks.addRunJevSpend,
       updateRun: mocks.updateRun,
       updateRunIfInFlight: mocks.updateRunIfInFlight,
       updateConfig: mocks.updateConfig,
+      failPendingRun: mocks.failPendingRun,
     },
   }),
 );
@@ -132,7 +134,7 @@ describe("runAiVisibilityCheck", () => {
       { id: "prompt_1", prompt: "best tools" },
     ]);
     mocks.getCompletedRunsForConfig.mockResolvedValue([]);
-    mocks.sumJevSpendSince.mockResolvedValue(0);
+    mocks.addRunJevSpend.mockResolvedValue(true);
   });
 
   it("uses a literal name without Jev, and does not count Hunter Exteriors", async () => {
@@ -323,6 +325,13 @@ describe("runAiVisibilityCheck", () => {
       p: 0.97,
       costUsd: WEEKLY_JEV_CAP_USD - 0.000001,
     });
+    // The durable ledger outlives each tick's in-memory budget.
+    let recorded = 0;
+    mocks.addRunJevSpend.mockImplementation(async ({ usd, capUsd }) => {
+      if (capUsd !== undefined && recorded + usd > capUsd) return false;
+      recorded += usd;
+      return true;
+    });
     const answer = () =>
       explorerAnswer([
         { text: "A timber shop in town builds tables.", brandMentioned: false },
@@ -339,13 +348,21 @@ describe("runAiVisibilityCheck", () => {
 
     mocks.explorePrompt.mockResolvedValueOnce(answer());
     await tick();
-    const since = Date.parse(String(mocks.sumJevSpendSince.mock.calls[0]?.[0]));
+    const reserve = mocks.addRunJevSpend.mock.calls[0]?.[0];
+    expect(reserve).toMatchObject({
+      runId: "run_1",
+      capUsd: WEEKLY_JEV_CAP_USD,
+    });
+    const since = Date.parse(String(reserve?.sinceIso));
     expect(Date.now() - since).toBeGreaterThanOrEqual(JEV_BUDGET_WINDOW_MS);
     expect(Date.now() - since).toBeLessThan(JEV_BUDGET_WINDOW_MS + 60_000);
-
-    // Next tick, 5 minutes later: the ledger now holds the first run's spend.
+    // Reserved before the call, so a run that dies after it still counts.
+    expect(mocks.addRunJevSpend.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.askJevNamed.mock.invocationCallOrder[0],
+    );
     const first = JSON.parse(String(lastCompletion()?.detail));
-    mocks.sumJevSpendSince.mockResolvedValue(first.jevSpendUsd);
+    expect(first.jevSpendUsd).toBeCloseTo(recorded, 12);
+
     mocks.explorePrompt.mockResolvedValueOnce(answer());
     await tick();
 
@@ -354,7 +371,7 @@ describe("runAiVisibilityCheck", () => {
     expect(second.prompts[0].results[0].brandMentioned).toBeNull();
   });
 
-  it("asks Jev nothing when the spend ledger cannot be read", async () => {
+  it("keeps the reserved spend of a run that fails after asking Jev", async () => {
     mocks.getValidatedConfig.mockResolvedValue({
       ...config,
       brand: "Acme Timber",
@@ -363,28 +380,38 @@ describe("runAiVisibilityCheck", () => {
     mocks.getActivePromptsForConfig.mockResolvedValue([
       { id: "p1", prompt: "who" },
     ]);
-    mocks.sumJevSpendSince.mockRejectedValue(new Error("d1 down"));
-    const logged = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => undefined);
+    mocks.askJevNamed.mockResolvedValue({ p: 0.97, costUsd: 0.00003 });
     mocks.explorePrompt.mockResolvedValueOnce(
       explorerAnswer([
         { text: "A timber shop in town builds tables.", brandMentioned: false },
       ]),
     );
-
-    await runAiVisibilityCheck({
-      configId: "config_1",
-      projectId: "project_1",
-      billingCustomer,
-      trigger: "scheduled",
-      nameBudget: { spentUsd: 0, capUsd: WEEKLY_JEV_CAP_USD },
+    mocks.updateRunIfInFlight.mockImplementation(async (_id, data) => {
+      if (data.status === "completed") throw new Error("d1 write failed");
+      return true;
     });
 
-    expect(mocks.askJevNamed).not.toHaveBeenCalled();
-    expect(logged).toHaveBeenCalledWith(
-      expect.stringContaining("ledger unreadable"),
-      expect.any(Error),
+    await expect(
+      runAiVisibilityCheck({
+        configId: "config_1",
+        projectId: "project_1",
+        billingCustomer,
+        trigger: "scheduled",
+        nameBudget: { spentUsd: 0, capUsd: WEEKLY_JEV_CAP_USD },
+      }),
+    ).rejects.toThrow("d1 write failed");
+
+    expect(mocks.askJevNamed).toHaveBeenCalledTimes(1);
+    // Reserve, then settle to the reported cost, both on the run row before
+    // it fails; failing the run leaves its detail (and spend) in place.
+    const recorded = mocks.addRunJevSpend.mock.calls.reduce(
+      (sum, [call]) => sum + call.usd,
+      0,
+    );
+    expect(recorded).toBeCloseTo(0.00003, 12);
+    expect(mocks.failRunIfActive).toHaveBeenCalledWith(
+      "run_1",
+      "d1 write failed",
     );
   });
 });

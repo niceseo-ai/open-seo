@@ -84,7 +84,7 @@ vi.mock(
         mocks.prompts.map((p) => ({ ...p })),
       ),
       getCompletedRunsForConfig: vi.fn(async () => []),
-      sumJevSpendSince: vi.fn(async () => 0),
+      addRunJevSpend: vi.fn(async () => true),
       updateConfig: mocks.updateConfig,
     },
   }),

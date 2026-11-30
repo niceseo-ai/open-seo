@@ -8,6 +8,7 @@ import {
   JEV_BUDGET_WINDOW_MS,
   WEEKLY_JEV_CAP_USD,
   gradeAnswerName,
+  type JevLedger,
   type NameBudget,
 } from "@/server/features/ai-visibility/services/brandNameDecision";
 import { askJevNamed } from "@/server/features/ai-visibility/services/jevBrandName";
@@ -117,25 +118,21 @@ function countPrompts(promptResults: RunDetail["prompts"]) {
 
 /**
  * The scheduler builds a fresh budget every tick, so on its own the "weekly"
- * cap reset every 5 minutes. Add what completed runs spent in the window,
- * once per budget, so runs later in the same pass are not counted twice.
- * An unreadable ledger counts as a full cap: unknown spend is spent.
- * ponytail: runs in flight in a concurrent tick, or that fail after asking
- * Jev, are not counted; a reserve-before-call ledger closes that gap.
+ * cap reset every 5 minutes. This run's row is the durable ledger: each Jev
+ * call is reserved on it before it is made, against every run started in the
+ * window, so concurrent ticks and runs that fail after a call still count.
  */
-async function addWindowJevSpend(budget: NameBudget): Promise<void> {
-  if (budget.priorSpentUsd !== undefined) return;
-  try {
-    budget.priorSpentUsd = await AiVisibilityRepository.sumJevSpendSince(
-      new Date(Date.now() - JEV_BUDGET_WINDOW_MS).toISOString(),
-    );
-  } catch (error) {
-    console.error(
-      "AI visibility: Jev spend ledger unreadable; name checks stay undecided this pass",
-      error,
-    );
-    budget.priorSpentUsd = budget.capUsd;
-  }
+function runJevLedger(runId: string, capUsd: number): JevLedger {
+  return {
+    reserve: (usd) =>
+      AiVisibilityRepository.addRunJevSpend({
+        runId,
+        usd,
+        capUsd,
+        sinceIso: new Date(Date.now() - JEV_BUDGET_WINDOW_MS).toISOString(),
+      }),
+    settle: (usd) => AiVisibilityRepository.addRunJevSpend({ runId, usd }),
+  };
 }
 
 // getBrandLookup exposes no cache/paid signal, and any freshness heuristic
@@ -168,6 +165,7 @@ async function applyNameGrades(
   brand: string,
   website: string,
   budget: NameBudget,
+  ledger: JevLedger,
 ): Promise<void> {
   for (const row of results) {
     // Older fixtures omit `text`. Leave their stored flag alone.
@@ -178,6 +176,7 @@ async function applyNameGrades(
       text: row.text,
       askJev: askJevNamed,
       budget,
+      ledger,
     });
     row.brandMentioned = grade.named;
     row.nameProbability = grade.p;
@@ -299,7 +298,6 @@ export async function executeAiVisibilityRun(input: {
 
     let promptExplorerCalls = 0;
     let promptRetries = 0;
-    await addWindowJevSpend(input.nameBudget);
     // The budget can be shared by every config in a scheduled tick; this run
     // stores only what it spent itself.
     const jevSpentBefore = input.nameBudget.spentUsd;
@@ -375,6 +373,7 @@ export async function executeAiVisibilityRun(input: {
           config.brand,
           project.domain ?? "",
           input.nameBudget,
+          runJevLedger(input.runId, input.nameBudget.capUsd),
         );
         promptResults.push({
           promptId: trackedPrompt.id,

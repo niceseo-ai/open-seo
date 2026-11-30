@@ -757,7 +757,8 @@ describe("gradeAnswerName", () => {
       });
     }
     expect(down).toHaveBeenCalledTimes(MAX_JEV_FAILURES);
-    expect(budget.spentUsd).toBe(0);
+    // A call that throws may still be billed: its estimate stays charged.
+    expect(budget.spentUsd).toBeGreaterThan(0);
 
     const flaky = { spentUsd: 0, capUsd: WEEKLY_JEV_CAP_USD, failures: 2 };
     const ok = jev(0.97);

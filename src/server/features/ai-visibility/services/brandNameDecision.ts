@@ -42,8 +42,17 @@ export type NameBudget = {
   capUsd: number;
   /** Consecutive failed Jev calls in this pass (shared like the spend). */
   failures?: number;
-  /** Spend that completed runs already recorded in the window, before this pass. */
-  priorSpentUsd?: number;
+};
+
+/**
+ * Durable Jev spend shared by every worker, so concurrent passes and runs
+ * that fail after a call all count against WEEKLY_JEV_CAP_USD.
+ */
+export type JevLedger = {
+  /** Records usd only if the rolling window stays within the cap. */
+  reserve: (usd: number) => Promise<boolean>;
+  /** Records usd with no cap check: the call already happened. */
+  settle: (usd: number) => Promise<unknown>;
 };
 
 export type JevDecisionBody = {
@@ -391,6 +400,8 @@ function fallbackGrade(): NameGrade {
  * Literal brand string → named, and Jev is not called.
  * Otherwise ask Jev. p >= 0.5 counts as named. 0.1 < p < 0.9 is unsure.
  * A missing, failed or over-budget Jev call is undecided (named: null).
+ * The estimate is charged before the call, so a failed or invalid reply
+ * stays charged; a reported cost replaces it once the reply arrives.
  */
 export async function gradeAnswerName(input: {
   brand: string;
@@ -398,6 +409,7 @@ export async function gradeAnswerName(input: {
   text: string;
   askJev?: (body: JevDecisionBody) => Promise<JevNamedAnswer>;
   budget?: NameBudget;
+  ledger?: JevLedger;
 }): Promise<NameGrade> {
   if (literalBrandInAnswer(input.text, input.brand)) {
     return { named: true, p: null, unsure: false, source: "literal" };
@@ -411,13 +423,28 @@ export async function gradeAnswerName(input: {
   }
   const body = jevDecisionBody(input.brand, input.website, input.text);
   const estimate = estimateJevCostUsd(body);
-  if (
-    input.budget &&
-    (input.budget.priorSpentUsd ?? 0) + input.budget.spentUsd + estimate >
-      input.budget.capUsd
-  ) {
+  if (input.budget && input.budget.spentUsd + estimate > input.budget.capUsd) {
     return fallbackGrade();
   }
+  // An unreadable ledger is a full cap: unknown spend is spent.
+  const reserved = await input.ledger?.reserve(estimate).catch((error) => {
+    console.error("AI visibility: Jev spend ledger unreadable", error);
+    return false;
+  });
+  if (reserved === false) return fallbackGrade();
+  if (input.budget) input.budget.spentUsd += estimate;
+  const charge = async (costUsd: number | undefined) => {
+    const delta =
+      typeof costUsd === "number" && costUsd > 0 ? costUsd - estimate : 0;
+    if (delta === 0) return;
+    if (input.budget) input.budget.spentUsd += delta;
+    await input.ledger?.settle(delta).catch((error: unknown) => {
+      console.error(
+        "AI visibility: Jev cost not settled; estimate kept",
+        error,
+      );
+    });
+  };
   const failed = () => {
     if (input.budget) input.budget.failures = (input.budget.failures ?? 0) + 1;
     return fallbackGrade();
@@ -425,18 +452,12 @@ export async function gradeAnswerName(input: {
 
   try {
     const answer = await input.askJev(body);
+    await charge(answer?.costUsd);
     const p = answer?.p;
     if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 1) {
       return failed();
     }
-    if (input.budget) {
-      input.budget.failures = 0;
-      const charged =
-        typeof answer.costUsd === "number" && answer.costUsd > 0
-          ? answer.costUsd
-          : estimate;
-      input.budget.spentUsd += charged;
-    }
+    if (input.budget) input.budget.failures = 0;
     const graded = gradeFromProbability(p);
     return { named: graded.named, p, unsure: graded.unsure, source: "jev" };
   } catch {
