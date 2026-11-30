@@ -262,6 +262,11 @@ const dohAnswer = (type: number, data: string) =>
     status: 200,
   });
 
+const dnsStatus = (status: number) => () =>
+  Promise.resolve(
+    new Response(JSON.stringify({ Status: status }), { status: 200 }),
+  );
+
 describe("default DoH resolver", () => {
   beforeEach(() => {
     vi.stubGlobal("fetch", vi.fn());
@@ -270,18 +275,55 @@ describe("default DoH resolver", () => {
     vi.unstubAllGlobals();
   });
 
-  /** A answers; AAAA fails (timeout/SERVFAIL). */
-  function stubAOnly(aData: string) {
+  /** A answers; AAAA gets the given (failing or empty) response. */
+  function stubA(aData: string, aaaa: () => Promise<Response>) {
     vi.mocked(fetch).mockImplementation((input) => {
       const url = String(input instanceof Request ? input.url : input);
-      if (url.includes("type=AAAA"))
-        return Promise.reject(new Error("timeout"));
+      if (url.includes("type=AAAA")) return aaaa();
       return Promise.resolve(dohAnswer(1, aData));
     });
   }
 
+  const aaaaFailures: [string, () => Promise<Response>][] = [
+    [
+      "timeout",
+      () => Promise.reject(new DOMException("timed out", "TimeoutError")),
+    ],
+    ["network error", () => Promise.reject(new TypeError("fetch failed"))],
+    ["HTTP 503", () => Promise.resolve(new Response("", { status: 503 }))],
+    ["SERVFAIL", dnsStatus(2)],
+    ["REFUSED", dnsStatus(5)],
+  ];
+
+  it.each(aaaaFailures)(
+    "fails closed on a public A record when the AAAA lookup hits %s",
+    async (_label, aaaa) => {
+      stubA("93.184.216.34", aaaa);
+      await expect(
+        normalizeAndValidateStartUrl("https://example.com/"),
+      ).rejects.toMatchObject({
+        code: "CRAWL_TARGET_BLOCKED",
+      } satisfies Partial<AppError>);
+      await expect(
+        createCrawlHostGuard()("https://example.com/"),
+      ).resolves.toBe(false);
+    },
+  );
+
+  it("fails closed when the A lookup fails but AAAA is public", async () => {
+    vi.mocked(fetch).mockImplementation((input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      return url.includes("type=AAAA")
+        ? Promise.resolve(dohAnswer(28, "2606:4700::1111"))
+        : dnsStatus(2)();
+    });
+    await expect(createCrawlHostGuard()("https://example.com/")).resolves.toBe(
+      false,
+    );
+  });
+
   it("still blocks a private A record when the AAAA lookup fails", async () => {
-    stubAOnly("10.0.0.5");
+    stubA("10.0.0.5", () => Promise.reject(new Error("timeout")));
     await expect(
       normalizeAndValidateStartUrl("https://a.attacker.example/"),
     ).rejects.toMatchObject({
@@ -289,11 +331,21 @@ describe("default DoH resolver", () => {
     } satisfies Partial<AppError>);
   });
 
-  it("allows a public A record when the AAAA lookup fails", async () => {
-    stubAOnly("93.184.216.34");
+  it("allows a public A record with a valid empty NOERROR AAAA answer", async () => {
+    stubA("93.184.216.34", dnsStatus(0));
     await expect(
       normalizeAndValidateStartUrl("https://example.com/"),
     ).resolves.toBe("https://example.com/");
+    await expect(createCrawlHostGuard()("https://example.com/")).resolves.toBe(
+      true,
+    );
+  });
+
+  it("blocks a name that is NXDOMAIN for both families", async () => {
+    vi.mocked(fetch).mockImplementation(dnsStatus(3));
+    await expect(createCrawlHostGuard()("https://gone.example/")).resolves.toBe(
+      false,
+    );
   });
 
   it("blocks a private AAAA (IPv4-mapped) answer", async () => {

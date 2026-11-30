@@ -163,10 +163,19 @@ async function resolveAddressRecords(
     },
   );
 
-  if (!response.ok) return [];
+  if (!response.ok) {
+    throw new Error(`DoH ${type} lookup failed: HTTP ${response.status}`);
+  }
 
   const body: DnsJsonResponse = await response.json();
-  if (body.Status !== 0 || !Array.isArray(body.Answer)) return [];
+  // NXDOMAIN (3) is a real "no such name" answer, and NOERROR (0) without an
+  // Answer is a real empty family (an IPv4-only host's AAAA). Anything else
+  // (SERVFAIL, REFUSED, ...) leaves the family unknown, so it is an error.
+  if (body.Status === 3) return [];
+  if (body.Status !== 0) {
+    throw new Error(`DoH ${type} lookup failed: DNS status ${body.Status}`);
+  }
+  if (!Array.isArray(body.Answer)) return [];
 
   const expectedType = type === "A" ? 1 : 28;
   return body.Answer.filter(
@@ -180,26 +189,18 @@ type ResolveHostIps = (hostname: string) => Promise<string[]>;
 
 /**
  * Default resolver: DNS-over-HTTPS via fetch, so it works on Cloudflare
- * Workers and Node alike (no node:dns). A and AAAA are looked up
- * independently: if one fails the other's answers are still returned, so an
- * attacker cannot hide a private A record by making the AAAA query fail.
- * Throws only when both lookups fail.
+ * Workers and Node alike (no node:dns). Both A and AAAA must answer: if either
+ * lookup fails (timeout, network error, SERVFAIL), the unseen family could
+ * hold a private address, so the whole lookup throws and the caller fails
+ * closed. Only a genuine empty answer (NOERROR/NXDOMAIN) counts as "none".
  */
-const resolveHostIpsViaDoh: ResolveHostIps = async (hostname) => {
-  const settled = await Promise.allSettled([
-    resolveAddressRecords(hostname, "A"),
-    resolveAddressRecords(hostname, "AAAA"),
-  ]);
-  const addresses: string[] = [];
-  for (const result of settled) {
-    if (result.status === "fulfilled") addresses.push(...result.value);
-  }
-  const failed = settled.find((r) => r.status === "rejected");
-  if (failed && settled.every((r) => r.status === "rejected")) {
-    throw failed.reason;
-  }
-  return addresses;
-};
+const resolveHostIpsViaDoh: ResolveHostIps = async (hostname) =>
+  (
+    await Promise.all([
+      resolveAddressRecords(hostname, "A"),
+      resolveAddressRecords(hostname, "AAAA"),
+    ])
+  ).flat();
 
 /**
  * True unless the host is proven public: blocked when ANY resolved address is

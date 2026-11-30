@@ -151,6 +151,67 @@ describe("Google API request timeouts (F7)", () => {
     });
   });
 
+  it.each([401, 500])(
+    "GSC: a %i whose error body stalls -> status-0 GscApiError, not the HTTP status",
+    async (status) => {
+      const controller = new AbortController();
+      vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+      mocks.fetch.mockImplementation((_input, init) =>
+        Promise.resolve(new Response(stallingBody(init?.signal), { status })),
+      );
+
+      const error = await settle(
+        createGscClient({ userId: "u" }).listSites(),
+        () => controller.abort(new DOMException("timed out", "TimeoutError")),
+      );
+
+      expect(error).toBeInstanceOf(GscApiError);
+      expect(error).toMatchObject({
+        status: 0,
+        message: "Search Console did not respond in time. Retry shortly.",
+      });
+    },
+  );
+
+  it("GSC: a 401 with a readable body keeps its HTTP status", async () => {
+    mocks.fetch.mockResolvedValue(new Response("denied", { status: 401 }));
+    await expect(
+      createGscClient({ userId: "u" }).listSites(),
+    ).rejects.toMatchObject({ status: 401 });
+  });
+
+  it("GA4 Data: a 403 whose error body stalls -> status-0 Ga4DataApiError", async () => {
+    const controller = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    mocks.fetch.mockImplementation((_input, init) =>
+      Promise.resolve(
+        new Response(stallingBody(init?.signal), { status: 403 }),
+      ),
+    );
+    const client = createGa4DataClient({
+      userId: "u",
+      ga4AccountId: "a",
+      propertyId: "properties/123",
+    });
+
+    const error = await settle(
+      client.runReport({
+        dateRanges: [{ startDate: "2026-07-01", endDate: "2026-07-28" }],
+        dimensions: [{ name: "hostName" }],
+        metrics: [{ name: "sessions" }],
+        offset: "0",
+        limit: "100",
+        orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
+        keepEmptyRows: false,
+        returnPropertyQuota: true,
+      }),
+      () => controller.abort(new DOMException("timed out", "TimeoutError")),
+    );
+
+    expect(error).toBeInstanceOf(Ga4DataApiError);
+    expect(error).toMatchObject({ status: 0 });
+  });
+
   it("GSC: non-timeout network errors still propagate unchanged", async () => {
     const boom = new TypeError("fetch failed");
     mocks.fetch.mockRejectedValue(boom);

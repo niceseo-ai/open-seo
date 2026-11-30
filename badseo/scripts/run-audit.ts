@@ -7,11 +7,14 @@
  *
  * It reimplements only the crawl *frontier* loop — deliberately, so it can
  * crawl localhost (the production frontier's SSRF policy blocks private hosts).
+ * crawlPage's fetch-time host guard is therefore harnessHostGuard: it allows
+ * only the harness's own target origin instead of public-only DNS.
  * Every actual detection call below is imported straight from ../src.
  *
  *   pnpm --filter badseo audit                 # against http://localhost:8787
  *   tsx scripts/run-audit.ts http://host:port  # against any origin
  */
+import { pathToFileURL } from "node:url";
 import { crawlPage } from "../../src/server/workflows/site-audit-workflow-helpers";
 import {
   discoverUrls,
@@ -63,8 +66,32 @@ interface CrawlEntry {
   depth: number | null;
 }
 
+/** crawlPage host guard for the harness: only the target origin is fetched. */
+export function harnessHostGuard(
+  origin: string,
+): (url: string) => Promise<boolean> {
+  return async (url) => isSameOrigin(url, origin);
+}
+
+/**
+ * discoverUrls document fetcher for the harness. The production fetcher's
+ * SSRF policy refuses localhost, so this one applies harnessHostGuard instead
+ * and does not follow redirects (a redirected robots/sitemap reads as missing).
+ */
+export function harnessFetchDocument(
+  origin: string,
+): NonNullable<Parameters<typeof discoverUrls>[2]> {
+  const isHostAllowed = harnessHostGuard(origin);
+  return async (url, init, opts = {}) => {
+    if (!(await isHostAllowed(url))) return null;
+    if (opts.allowUrl && !opts.allowUrl(url)) return null;
+    const response = await fetch(url, { ...init, redirect: "manual" });
+    return { response, url };
+  };
+}
+
 /** BFS crawl frontier: link-discovered URLs first, sitemap-only URLs last. */
-async function crawl(origin: string): Promise<{
+export async function crawl(origin: string): Promise<{
   pages: CrawledPageResult[];
   links: CrawlLink[];
   completed: boolean;
@@ -72,6 +99,7 @@ async function crawl(origin: string): Promise<{
   const { urls: sitemapUrls, robotsText } = await discoverUrls(
     origin,
     MAX_PAGES,
+    harnessFetchDocument(origin),
   );
   const robots = parseRobotsTxt(origin, robotsText);
   const sitemapSet = new Set(
@@ -94,6 +122,7 @@ async function crawl(origin: string): Promise<{
 
   const pages: CrawledPageResult[] = [];
   const links: CrawlLink[] = [];
+  const isHostAllowed = harnessHostGuard(origin);
 
   const enqueue = (url: string, depth: number | null) => {
     const n = normalizeUrl(url);
@@ -123,7 +152,9 @@ async function crawl(origin: string): Promise<{
     }
 
     const crawled = await Promise.all(
-      batch.map((e) => crawlPage(e.url, e.depth, sitemapSet.has(e.url))),
+      batch.map((e) =>
+        crawlPage(e.url, e.depth, sitemapSet.has(e.url), isHostAllowed),
+      ),
     );
 
     for (let i = 0; i < crawled.length; i++) {
@@ -413,7 +444,13 @@ async function main() {
   process.exit(failures === 0 ? 0 : 1);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Run only as a script, so tests can import crawl() without starting the harness.
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

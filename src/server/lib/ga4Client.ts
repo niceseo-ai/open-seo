@@ -450,7 +450,18 @@ export function createGa4DataClient(opts: {
         const body = await response
           .text()
           .then((responseBody) => responseBody.slice(0, MAX_ERROR_BODY_LENGTH))
-          .catch(() => "");
+          .catch((error: unknown) => {
+            // A timed-out error body means no usable response: status 0,
+            // not the HTTP status whose body never arrived.
+            if (error instanceof Error && error.name === "TimeoutError") {
+              throw new Ga4DataApiError(
+                0,
+                "Google Analytics reporting is temporarily unavailable.",
+              );
+            }
+            if (isAbortError(error)) throw error;
+            return "";
+          });
         let upstreamReason: string | null = null;
         try {
           const parsed = googleErrorSchema.safeParse(JSON.parse(body));

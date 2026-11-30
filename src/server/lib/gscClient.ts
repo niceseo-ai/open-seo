@@ -133,7 +133,13 @@ export function createGscClient(opts: {
         signal: AbortSignal.timeout(GSC_REQUEST_TIMEOUT_MS),
       });
       if (!response.ok) {
-        const body = await response.text().catch(() => "");
+        // Swallow only a non-timeout read failure: a timed-out error body
+        // must reach the catch below and map to status 0, not to this status.
+        const body = await response.text().catch((error: unknown) => {
+          const name = error instanceof Error ? error.name : "";
+          if (name === "TimeoutError" || name === "AbortError") throw error;
+          return "";
+        });
         throw new GscApiError(
           response.status,
           messageForStatus(response.status, body),
