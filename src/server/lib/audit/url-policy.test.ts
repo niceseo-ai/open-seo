@@ -19,11 +19,19 @@ describe("normalizeAndValidateStartUrl", () => {
   });
 
   it("adds https when protocol is missing and strips hash", async () => {
-    vi.mocked(fetch).mockResolvedValue(
-      new Response(JSON.stringify({ Status: 0, Answer: [] }), {
-        status: 200,
-        headers: { "content-type": "application/dns-json" },
-      }),
+    vi.mocked(fetch).mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            Status: 0,
+            Answer: [{ type: 1, data: "93.184.216.34" }],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/dns-json" },
+          },
+        ),
+      ),
     );
 
     await expect(
@@ -57,10 +65,13 @@ describe("normalizeAndValidateStartUrl", () => {
 });
 
 const dnsOk = () =>
-  new Response(JSON.stringify({ Status: 0, Answer: [] }), {
-    status: 200,
-    headers: { "content-type": "application/dns-json" },
-  });
+  new Response(
+    JSON.stringify({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }),
+    {
+      status: 200,
+      headers: { "content-type": "application/dns-json" },
+    },
+  );
 const redirect = (location: string) =>
   new Response(null, { status: 301, headers: { location } });
 
@@ -222,19 +233,19 @@ describe("hostnameResolvesToBlockedAddress", () => {
     ).resolves.toBe(false);
   });
 
-  it("fails open when the resolver errors or returns nothing (documented)", async () => {
+  it("fails closed when the resolver errors or returns nothing", async () => {
     await expect(
       hostnameResolvesToBlockedAddress(
         "down.example",
         vi.fn().mockRejectedValue(new Error("doh down")),
       ),
-    ).resolves.toBe(false);
+    ).resolves.toBe(true);
     await expect(
       hostnameResolvesToBlockedAddress(
         "nx.example",
         vi.fn().mockResolvedValue([]),
       ),
-    ).resolves.toBe(false);
+    ).resolves.toBe(true);
   });
 
   it("does not resolve IP literals", async () => {
@@ -318,18 +329,17 @@ describe("createCrawlHostGuard", () => {
     await expect(allowed("https://example.com/page")).resolves.toBe(true);
   });
 
-  it("looks a host up once and reuses the verdict across URLs", async () => {
-    const resolve = vi.fn().mockResolvedValue(["93.184.216.34"]);
+  it("caches no approval: a host that rebinds to a private address is refused on its next fetch", async () => {
+    const resolve = vi
+      .fn()
+      .mockResolvedValueOnce(["93.184.216.34"])
+      .mockResolvedValueOnce(["10.0.0.5"])
+      .mockResolvedValueOnce(["169.254.169.254"]);
     const allowed = createCrawlHostGuard(resolve);
-    await Promise.all([
-      allowed("https://example.com/a"),
-      allowed("https://example.com/b"),
-      allowed("https://EXAMPLE.com/c"),
-    ]);
-    await allowed("https://example.com/d");
-    expect(resolve).toHaveBeenCalledTimes(1);
-    await allowed("https://www.example.com/");
-    expect(resolve).toHaveBeenCalledTimes(2);
+    await expect(allowed("https://rebind.example/a")).resolves.toBe(true);
+    await expect(allowed("https://rebind.example/b")).resolves.toBe(false);
+    await expect(allowed("https://REBIND.example/c")).resolves.toBe(false);
+    expect(resolve).toHaveBeenCalledTimes(3);
   });
 
   it("rejects private and metadata IP literals without a lookup", async () => {
@@ -353,12 +363,20 @@ describe("createCrawlHostGuard", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it("fails open on resolver errors but rejects unparseable URLs", async () => {
-    const allowed = createCrawlHostGuard(
-      vi.fn().mockRejectedValue(new Error("down")),
+  it("fails closed on resolver errors or empty answers, and rejects unparseable URLs", async () => {
+    await expect(
+      createCrawlHostGuard(vi.fn().mockRejectedValue(new Error("down")))(
+        "https://example.com/",
+      ),
+    ).resolves.toBe(false);
+    await expect(
+      createCrawlHostGuard(vi.fn().mockResolvedValue([]))(
+        "https://internal-only.example/",
+      ),
+    ).resolves.toBe(false);
+    await expect(createCrawlHostGuard(vi.fn())("not a url")).resolves.toBe(
+      false,
     );
-    await expect(allowed("https://example.com/")).resolves.toBe(true);
-    await expect(allowed("not a url")).resolves.toBe(false);
   });
 });
 

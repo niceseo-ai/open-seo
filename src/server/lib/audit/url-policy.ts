@@ -202,11 +202,11 @@ const resolveHostIpsViaDoh: ResolveHostIps = async (hostname) => {
 };
 
 /**
- * True when ANY resolved address is non-public. Failure mode (intentional,
- * fail-open): NXDOMAIN, no records, or a resolver outage returns false. The
- * fetch that follows an unresolvable host fails by itself, and a DoH outage
- * must not turn every audit into a zero-page crawl. Only positive evidence of
- * a private address blocks.
+ * True unless the host is proven public: blocked when ANY resolved address is
+ * non-public, and also (fail closed) when the lookup errors or returns no
+ * addresses. The fetch that follows resolves the name again through the
+ * runtime's own resolver, which can answer differently (split-horizon or
+ * internal-only names), so "DoH could not resolve it" is never treated as safe.
  */
 export async function hostnameResolvesToBlockedAddress(
   hostname: string,
@@ -216,49 +216,92 @@ export async function hostnameResolvesToBlockedAddress(
   if (!host || isIpLiteral(host)) return false;
 
   try {
-    return (await resolve(host)).some(isBlockedIpAddress);
+    const addresses = await resolve(host);
+    return addresses.length === 0 || addresses.some(isBlockedIpAddress);
   } catch {
-    return false;
+    return true;
   }
 }
 
 /**
  * Fetch-time SSRF guard for crawled URLs. Returns a function that resolves to
  * true when the URL's host is safe to fetch: not a blocked name or private IP
- * literal, and (for names) not resolving to a non-public address. Verdicts are
- * cached per hostname for the guard's lifetime, so a same-origin crawl costs
- * one lookup per host per guard, and the guard should be short-lived (one per
- * crawl chunk) so a DNS-rebinding window stays small.
+ * literal, and (for names) resolving only to public addresses.
+ *
+ * No verdict is cached: every call re-resolves, so a host that flips to a
+ * private address (DNS rebinding) is refused on its next fetch or redirect
+ * hop instead of riding an earlier approval.
+ *
+ * Residual window: workerd's fetch() exposes no lookup hook or connected-IP,
+ * so the runtime resolves the name again after this check. Only the runtime's
+ * network policy closes that gap at connection time — workerd defaults to
+ * public-only peers, but Miniflare (self-host `vite preview`) widens it to
+ * private, so self-host needs a host-level egress rule as well.
  */
 export function createCrawlHostGuard(
   resolve: ResolveHostIps = resolveHostIpsViaDoh,
 ): (url: string) => Promise<boolean> {
-  const verdicts = new Map<string, Promise<boolean>>();
-  return (url) => {
+  return async (url) => {
     let host: string;
     try {
       host = normalizeHost(new URL(url).hostname);
     } catch {
-      return Promise.resolve(false);
+      return false;
     }
-    if (isBlockedHost(host)) return Promise.resolve(false);
-    if (isIpLiteral(host)) return Promise.resolve(true);
-    let verdict = verdicts.get(host);
-    if (!verdict) {
-      verdict = hostnameResolvesToBlockedAddress(host, resolve).then(
-        (blocked) => !blocked,
-      );
-      verdicts.set(host, verdict);
-    }
-    return verdict;
+    if (isBlockedHost(host)) return false;
+    if (isIpLiteral(host)) return true;
+    return !(await hostnameResolvesToBlockedAddress(host, resolve));
   };
+}
+
+const MAX_GUARDED_REDIRECTS = 5;
+
+/**
+ * fetch() whose redirects can never skip the SSRF guard. Redirects are
+ * followed manually, and every hop (the first one included) must pass
+ * isCrawlableUrl, `allowUrl` and a fresh DNS check BEFORE it is requested.
+ * Returns null when a hop is refused or the chain is too long; network
+ * errors propagate to the caller.
+ */
+export async function fetchWithSsrfGuard(
+  url: string,
+  init: RequestInit,
+  opts: {
+    allowUrl?: (url: string) => boolean;
+    isHostAllowed?: (url: string) => Promise<boolean>;
+  } = {},
+): Promise<{ response: Response; url: string } | null> {
+  const isHostAllowed = opts.isHostAllowed ?? createCrawlHostGuard();
+  let current = url;
+  for (let hop = 0; hop <= MAX_GUARDED_REDIRECTS; hop++) {
+    if (
+      !isCrawlableUrl(current) ||
+      (opts.allowUrl && !opts.allowUrl(current)) ||
+      !(await isHostAllowed(current))
+    ) {
+      return null;
+    }
+    const response = await fetch(current, { ...init, redirect: "manual" });
+    const location =
+      response.status >= 300 && response.status < 400
+        ? response.headers.get("location")
+        : null;
+    if (!location) return { response, url: current };
+    await response.body?.cancel();
+    try {
+      current = new URL(location, current).toString();
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
  * Synchronous SSRF check for URLs discovered mid-crawl (links, redirect
  * targets, sitemap entries). Blocks non-http(s) schemes, private/loopback IP
  * literals, and internal hostnames. It cannot resolve DNS: the DNS half runs
- * at fetch time through createCrawlHostGuard (see crawlPage), cached per host.
+ * at fetch time through createCrawlHostGuard (see crawlPage), on every fetch.
  */
 export function isCrawlableUrl(url: string): boolean {
   let parsed: URL;

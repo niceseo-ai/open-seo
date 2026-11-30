@@ -120,9 +120,10 @@ export function createGscClient(opts: {
   ): Promise<T> {
     const token = await getToken();
     const hasBody = init?.body !== undefined;
-    let response: Response;
+    // The body read stays inside the try: the timeout signal also aborts a
+    // body that stalls after prompt headers, and that must map the same way.
     try {
-      response = await fetch(url, {
+      const response = await fetch(url, {
         method: init?.method ?? "GET",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -131,6 +132,15 @@ export function createGscClient(opts: {
         body: hasBody ? JSON.stringify(init?.body) : undefined,
         signal: AbortSignal.timeout(GSC_REQUEST_TIMEOUT_MS),
       });
+      if (!response.ok) {
+        const body = await response.text().catch(() => "");
+        throw new GscApiError(
+          response.status,
+          messageForStatus(response.status, body),
+          body,
+        );
+      }
+      return (await response.json()) as T;
     } catch (error) {
       // Status 0 = no HTTP response (same convention as the GA4 clients).
       if (error instanceof Error && error.name === "TimeoutError") {
@@ -141,15 +151,6 @@ export function createGscClient(opts: {
       }
       throw error;
     }
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new GscApiError(
-        response.status,
-        messageForStatus(response.status, body),
-        body,
-      );
-    }
-    return (await response.json()) as T;
   }
 
   return {

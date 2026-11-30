@@ -3,6 +3,7 @@
  */
 import robotsParser from "robots-parser";
 import { XMLParser } from "fast-xml-parser";
+import { fetchWithSsrfGuard } from "./url-policy";
 import { isSameOrigin, normalizeUrl } from "./url-utils";
 
 const SITEMAP_FETCH_TIMEOUT_MS = 15_000;
@@ -39,10 +40,12 @@ export interface RobotsResult {
  */
 async function fetchRobotsTxtText(origin: string): Promise<string | null> {
   try {
-    const response = await fetch(`${origin}/robots.txt`, {
+    const fetched = await fetchWithSsrfGuard(`${origin}/robots.txt`, {
       headers: { "User-Agent": "OpenSEO-Audit/1.0" },
       signal: AbortSignal.timeout(10_000),
     });
+    if (!fetched) return null;
+    const { response } = fetched;
 
     if (!response.ok) return null;
     return (await response.text()).slice(0, MAX_ROBOTS_TXT_BYTES);
@@ -172,15 +175,21 @@ async function fetchSitemapDocumentWithRetry(sitemapUrl: string): Promise<{
 
   for (let attempt = 0; attempt <= SITEMAP_RETRIES; attempt++) {
     try {
-      const response = await fetch(normalizedSitemapUrl, {
-        headers: { "User-Agent": "OpenSEO-Audit/1.0" },
-        signal: AbortSignal.timeout(SITEMAP_FETCH_TIMEOUT_MS),
-      });
-
-      const finalUrl = normalizeUrl(response.url, normalizedSitemapUrl);
-      if (!finalUrl || !isSameOrigin(finalUrl, normalizedSitemapUrl)) {
+      // Every redirect hop must stay same-origin and pass the SSRF guard
+      // before it is requested, not after.
+      const fetched = await fetchWithSsrfGuard(
+        normalizedSitemapUrl,
+        {
+          headers: { "User-Agent": "OpenSEO-Audit/1.0" },
+          signal: AbortSignal.timeout(SITEMAP_FETCH_TIMEOUT_MS),
+        },
+        { allowUrl: (hop) => isSameOrigin(hop, normalizedSitemapUrl) },
+      );
+      const finalUrl = fetched && normalizeUrl(fetched.url);
+      if (!fetched || !finalUrl) {
         return { nestedSitemaps: [], pageUrls: [], timedOut: false };
       }
+      const { response } = fetched;
 
       if (!response.ok) {
         return { nestedSitemaps: [], pageUrls: [], timedOut: false };

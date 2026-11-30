@@ -268,9 +268,10 @@ async function exchangeCode(input: {
   clientSecret: string;
   redirectUri: string;
 }) {
-  let response: Response;
+  // The body read stays inside the try: the timeout signal also aborts a
+  // token body that stalls after prompt headers, and that must map the same way.
   try {
-    response = await fetch(GOOGLE_TOKEN_URL, {
+    const response = await fetch(GOOGLE_TOKEN_URL, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -282,6 +283,13 @@ async function exchangeCode(input: {
       }),
       signal: AbortSignal.timeout(GOOGLE_TOKEN_TIMEOUT_MS),
     });
+    if (!response.ok) {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        `Google rejected the ${input.integration.displayName} authorization code.`,
+      );
+    }
+    return googleTokenResponseSchema.parse(await response.json());
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
       throw new AppError(
@@ -291,13 +299,6 @@ async function exchangeCode(input: {
     }
     throw error;
   }
-  if (!response.ok) {
-    throw new AppError(
-      "VALIDATION_ERROR",
-      `Google rejected the ${input.integration.displayName} authorization code.`,
-    );
-  }
-  return googleTokenResponseSchema.parse(await response.json());
 }
 
 export async function createSelfHostedGoogleAuthorizationUrl(input: {

@@ -45,6 +45,17 @@ function hangUntilTimeout() {
   };
 }
 
+/** A body that sends nothing and errors only when the request signal aborts. */
+function stallingBody(signal: AbortSignal | null | undefined) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      signal?.addEventListener("abort", () => controller.error(signal.reason), {
+        once: true,
+      });
+    },
+  });
+}
+
 async function settle<T>(promise: Promise<T>, fire: () => void) {
   const outcome = promise.then(
     () => null,
@@ -117,6 +128,27 @@ describe("Google API request timeouts (F7)", () => {
     });
     expect(hang.requestedMs).toEqual([30_000]);
     expect(hang.signals[0]).toBeInstanceOf(AbortSignal);
+  });
+
+  it("GSC: headers arrive but the body stalls -> still a status-0 GscApiError", async () => {
+    const controller = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    mocks.fetch.mockImplementation((_input, init) =>
+      Promise.resolve(
+        new Response(stallingBody(init?.signal), { status: 200 }),
+      ),
+    );
+
+    const error = await settle(
+      createGscClient({ userId: "u" }).listSites(),
+      () => controller.abort(new DOMException("timed out", "TimeoutError")),
+    );
+
+    expect(error).toBeInstanceOf(GscApiError);
+    expect(error).toMatchObject({
+      status: 0,
+      message: "Search Console did not respond in time. Retry shortly.",
+    });
   });
 
   it("GSC: non-timeout network errors still propagate unchanged", async () => {
