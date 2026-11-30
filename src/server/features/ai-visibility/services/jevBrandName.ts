@@ -35,9 +35,13 @@ export async function askJevNamed(
   const answers = isRecord(record.answers) ? record.answers : {};
   const named = isRecord(answers.named) ? answers.named : {};
   const usage = isRecord(record.usage) ? record.usage : {};
+  // An explicit 0 is a reported cost; anything unusable is unknown (null),
+  // so the caller keeps its estimate. -0 reads as 0.
   const cost = usage.cost;
   const costUsd =
-    typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : 0;
+    typeof cost === "number" && Number.isFinite(cost) && cost >= 0
+      ? cost + 0
+      : null;
   // A reply with no usable probability may still have been billed: hand back
   // its reported cost so the caller settles it, and a null p so it stays
   // undecided.

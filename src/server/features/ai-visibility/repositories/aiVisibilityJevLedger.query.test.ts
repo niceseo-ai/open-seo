@@ -187,6 +187,39 @@ describe("weekly Jev spend ledger", () => {
     expect((await stored("me")).detail).toBe(corrupt);
   });
 
+  const NON_OBJECT_ROOTS = [
+    ["an array", "[]"],
+    ["a string", '"hello"'],
+    ["a number", "123"],
+    ["JSON null", "null"],
+    ["true", "true"],
+    ["false", "false"],
+  ];
+
+  it.each(NON_OBJECT_ROOTS)(
+    "refuses to reserve while an in-window run's detail is %s",
+    async (_label, detail) => {
+      await insertRun("broken", "failed", "2026-11-26T00:00:00.000Z", detail);
+      await insertRun("me", "running", "2026-11-28T00:00:00.000Z", null);
+      await expect(reserve("me", 0.01)).resolves.toBe(false);
+      expect((await stored("me")).detail).toBe("");
+    },
+  );
+
+  it.each(NON_OBJECT_ROOTS)(
+    "never acknowledges a write to a run whose own detail is %s",
+    async (_label, detail) => {
+      // json_set on a non-object root is a silent no-op: it must not count.
+      await insertRun("me", "running", "2026-11-28T00:00:00.000Z", detail);
+      await expect(reserve("me", 0.06)).resolves.toBe(false);
+      await expect(reserve("me", 0.06)).resolves.toBe(false);
+      await expect(addRunJevSpend({ runId: "me", usd: 0.005 })).resolves.toBe(
+        false,
+      );
+      expect((await stored("me")).detail).toBe(detail);
+    },
+  );
+
   it("reads legacy runs with no detail, no spend key or a null spend as zero", async () => {
     await insertRun("no_detail", "completed", "2026-11-25T00:00:00.000Z", null);
     await insertRun("empty", "completed", "2026-11-25T00:00:01.000Z", "{}");

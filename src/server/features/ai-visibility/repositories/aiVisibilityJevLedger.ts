@@ -13,10 +13,12 @@ const JEV_LEDGER_LOCK = 734629106;
  * detail with the same total. startedAt is always app-written ISO text, so
  * the window comparison holds in both databases.
  *
- * Unknown spend is spent: a recorded spend that is not a finite number >= 0
- * (or a detail that is not JSON) reads as null, which refuses every capped
- * reservation in its window and every write to that run. A null detail or a
- * missing or null jevSpendUsd is a run that spent nothing.
+ * Unknown spend is spent: a recorded spend that is not a finite number >= 0,
+ * or a detail that is not a JSON object (invalid JSON, an array, a scalar or
+ * JSON null, where setting the key would silently do nothing), reads as null,
+ * which refuses every capped reservation in its window and every write to
+ * that run. A SQL NULL detail or a missing or null jevSpendUsd is a run that
+ * spent nothing.
  */
 export async function addRunJevSpend(input: {
   runId: string;
@@ -32,7 +34,9 @@ export async function addRunJevSpend(input: {
       const value = sql`(${detail}::jsonb -> 'jevSpendUsd')`;
       const number = sql`(${detail}::jsonb ->> 'jevSpendUsd')::double precision`;
       return sql`(case
-        when ${detail} is null or ${value} is null or jsonb_typeof(${value}) = 'null' then 0::double precision
+        when ${detail} is null then 0::double precision
+        when jsonb_typeof(${detail}::jsonb) <> 'object' then null
+        when ${value} is null or jsonb_typeof(${value}) = 'null' then 0::double precision
         when jsonb_typeof(${value}) = 'number' and ${number} between 0 and 1e308 then ${number}
       end)`;
     }
@@ -41,6 +45,7 @@ export async function addRunJevSpend(input: {
     return sql`(case
       when ${detail} is null then 0
       when not json_valid(${detail}) then null
+      when json_type(${detail}) <> 'object' then null
       when ${type} is null or ${type} = 'null' then 0
       when ${type} in ('integer', 'real') and ${number} between 0 and 1e308 then ${number}
     end)`;
@@ -48,9 +53,12 @@ export async function addRunJevSpend(input: {
   const usd = postgres
     ? sql`${input.usd}::double precision`
     : sql`${input.usd}`;
+  // Settling a call back to its reported cost subtracts its estimate, which
+  // SQLite stored at 15 digits: floor the total at 0 so that rounding cannot
+  // leave a negative, unreadable spend that would lock the whole window.
   const newDetail = postgres
-    ? sql`jsonb_set(coalesce(detail, '{}')::jsonb, '{jevSpendUsd}', to_jsonb(${spendOf(sql`detail`)} + ${usd}))::text`
-    : sql`json_set(coalesce(detail, '{}'), '$.jevSpendUsd', ${spendOf(sql`detail`)} + ${usd})`;
+    ? sql`jsonb_set(coalesce(detail, '{}')::jsonb, '{jevSpendUsd}', to_jsonb(greatest(${spendOf(sql`detail`)} + ${usd}, 0::double precision)))::text`
+    : sql`json_set(coalesce(detail, '{}'), '$.jevSpendUsd', max(${spendOf(sql`detail`)} + ${usd}, 0))`;
   // sum() skips nulls, so an unreadable row nulls the total through the count.
   const withinCap =
     input.capUsd === undefined

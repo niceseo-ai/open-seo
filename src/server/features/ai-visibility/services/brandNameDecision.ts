@@ -70,7 +70,8 @@ export type JevDecisionBody = {
 export type JevNamedAnswer = {
   /** null when the reply carried no usable probability. */
   p: number | null;
-  costUsd: number;
+  /** null when the reply reported no usable cost: the estimate stands. */
+  costUsd: number | null;
 };
 
 const HYPHENS = /[\u2010\u2011\u2013]/g;
@@ -434,9 +435,9 @@ export async function gradeAnswerName(input: {
   });
   if (reserved === false) return fallbackGrade();
   if (input.budget) input.budget.spentUsd += estimate;
-  const charge = async (costUsd: number | undefined) => {
+  const charge = async (costUsd: number | null | undefined) => {
     const delta =
-      typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0
+      typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0
         ? costUsd - estimate
         : 0;
     if (delta === 0) return;

@@ -68,7 +68,7 @@ describe("gradeAnswerName Jev ledger", () => {
   it("keeps the estimate charged when an invalid reply reports no cost", async () => {
     const { state, ledger } = memoryLedger(WEEKLY_JEV_CAP_USD);
     const budget = { spentUsd: 0, capUsd: WEEKLY_JEV_CAP_USD };
-    await grade(async () => ({ p: 7, costUsd: 0 }), ledger, budget);
+    await grade(async () => ({ p: 7, costUsd: null }), ledger, budget);
     expect(state.recordedUsd).toBe(ESTIMATE);
     expect(budget.spentUsd).toBe(ESTIMATE);
     expect(ledger.settle).not.toHaveBeenCalled();
@@ -85,7 +85,7 @@ describe("gradeAnswerName Jev ledger", () => {
   it("cannot pass the cap with repeated invalid replies across passes", async () => {
     // Room for exactly three estimates in the window.
     const { state, ledger } = memoryLedger(ESTIMATE * 3.5);
-    const askJev = vi.fn(async () => ({ p: -1, costUsd: 0 }));
+    const askJev = vi.fn(async () => ({ p: -1, costUsd: null }));
     for (let pass = 0; pass < 10; pass += 1) {
       // Each pass builds a fresh in-memory budget, like the scheduler.
       await grade(askJev, ledger);
