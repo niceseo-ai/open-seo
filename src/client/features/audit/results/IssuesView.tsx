@@ -5,6 +5,7 @@ import {
   ISSUE_SEVERITY_ORDER,
   type IssueSeverity,
 } from "@/shared/audit-issues";
+import { SafeExternalLink } from "@/client/components/SafeExternalLink";
 import type { AuditResultsData } from "@/client/features/audit/results/types";
 
 type AuditIssueRow = AuditResultsData["issues"][number];
@@ -206,15 +207,14 @@ function AffectedUrlList({ issues }: { issues: AuditIssueRow[] }) {
           key={issue.id}
           className="px-3 py-1.5 text-sm flex flex-col gap-0.5 border-b border-base-300/50 last:border-b-0"
         >
-          <a
+          <SafeExternalLink
+            url={issue.pageUrl}
+            label={issue.pageUrl}
             className="link link-hover text-base-content/80 truncate"
-            href={issue.pageUrl}
-            target="_blank"
-            rel="noreferrer"
             title={issue.pageUrl}
           >
             {issue.pageUrl}
-          </a>
+          </SafeExternalLink>
           <IssueDetails detailsJson={issue.detailsJson} />
         </div>
       ))}

@@ -6,6 +6,8 @@ export { GscApiError, GscTokenError } from "./gscErrors";
 
 const GSC_API_BASE = "https://www.googleapis.com/webmasters/v3";
 const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
+/** A hung Google endpoint must not stall MCP tools, score exports or crons. */
+const GSC_REQUEST_TIMEOUT_MS = 30_000;
 
 /** A GSC REST call returned a non-2xx status. `status` drives user-facing messaging. */
 export type GscSite = {
@@ -118,23 +120,43 @@ export function createGscClient(opts: {
   ): Promise<T> {
     const token = await getToken();
     const hasBody = init?.body !== undefined;
-    const response = await fetch(url, {
-      method: init?.method ?? "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(hasBody ? { "Content-Type": "application/json" } : {}),
-      },
-      body: hasBody ? JSON.stringify(init?.body) : undefined,
-    });
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new GscApiError(
-        response.status,
-        messageForStatus(response.status, body),
-        body,
-      );
+    // The body read stays inside the try: the timeout signal also aborts a
+    // body that stalls after prompt headers, and that must map the same way.
+    try {
+      const response = await fetch(url, {
+        method: init?.method ?? "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(hasBody ? { "Content-Type": "application/json" } : {}),
+        },
+        body: hasBody ? JSON.stringify(init?.body) : undefined,
+        signal: AbortSignal.timeout(GSC_REQUEST_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        // Swallow only a non-timeout read failure: a timed-out error body
+        // must reach the catch below and map to status 0, not to this status.
+        const body = await response.text().catch((error: unknown) => {
+          const name = error instanceof Error ? error.name : "";
+          if (name === "TimeoutError" || name === "AbortError") throw error;
+          return "";
+        });
+        throw new GscApiError(
+          response.status,
+          messageForStatus(response.status, body),
+          body,
+        );
+      }
+      return (await response.json()) as T;
+    } catch (error) {
+      // Status 0 = no HTTP response (same convention as the GA4 clients).
+      if (error instanceof Error && error.name === "TimeoutError") {
+        throw new GscApiError(
+          0,
+          "Search Console did not respond in time. Retry shortly.",
+        );
+      }
+      throw error;
     }
-    return (await response.json()) as T;
   }
 
   return {

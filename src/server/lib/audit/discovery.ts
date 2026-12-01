@@ -3,9 +3,16 @@
  */
 import robotsParser from "robots-parser";
 import { XMLParser } from "fast-xml-parser";
+import { fetchWithSsrfGuard } from "./url-policy";
 import { isSameOrigin, normalizeUrl } from "./url-utils";
 
 const SITEMAP_FETCH_TIMEOUT_MS = 15_000;
+
+/**
+ * Fetches one robots.txt/sitemap document. Production always uses
+ * fetchWithSsrfGuard; only the badseo localhost harness swaps it out.
+ */
+type FetchDocument = typeof fetchWithSsrfGuard;
 // robots.txt is checkpointed as durable Workflow step state (~1MiB cap, shared
 // with the rest of the step's return). RFC 9309 requires parsers to handle at
 // least 500 KiB and permits ignoring anything beyond it — Google does exactly
@@ -37,12 +44,17 @@ export interface RobotsResult {
  * from parsing so Workflows can checkpoint the text as durable step state and
  * re-derive the parsed result deterministically on replay.
  */
-async function fetchRobotsTxtText(origin: string): Promise<string | null> {
+async function fetchRobotsTxtText(
+  origin: string,
+  fetchDocument: FetchDocument,
+): Promise<string | null> {
   try {
-    const response = await fetch(`${origin}/robots.txt`, {
+    const fetched = await fetchDocument(`${origin}/robots.txt`, {
       headers: { "User-Agent": "OpenSEO-Audit/1.0" },
       signal: AbortSignal.timeout(10_000),
     });
+    if (!fetched) return null;
+    const { response } = fetched;
 
     if (!response.ok) return null;
     return (await response.text()).slice(0, MAX_ROBOTS_TXT_BYTES);
@@ -158,7 +170,10 @@ async function readBodyCapped(
   return new TextDecoder().decode(joined);
 }
 
-async function fetchSitemapDocumentWithRetry(sitemapUrl: string): Promise<{
+async function fetchSitemapDocumentWithRetry(
+  sitemapUrl: string,
+  fetchDocument: FetchDocument,
+): Promise<{
   nestedSitemaps: string[];
   pageUrls: string[];
   timedOut: boolean;
@@ -172,15 +187,21 @@ async function fetchSitemapDocumentWithRetry(sitemapUrl: string): Promise<{
 
   for (let attempt = 0; attempt <= SITEMAP_RETRIES; attempt++) {
     try {
-      const response = await fetch(normalizedSitemapUrl, {
-        headers: { "User-Agent": "OpenSEO-Audit/1.0" },
-        signal: AbortSignal.timeout(SITEMAP_FETCH_TIMEOUT_MS),
-      });
-
-      const finalUrl = normalizeUrl(response.url, normalizedSitemapUrl);
-      if (!finalUrl || !isSameOrigin(finalUrl, normalizedSitemapUrl)) {
+      // Every redirect hop must stay same-origin and pass the SSRF guard
+      // before it is requested, not after.
+      const fetched = await fetchDocument(
+        normalizedSitemapUrl,
+        {
+          headers: { "User-Agent": "OpenSEO-Audit/1.0" },
+          signal: AbortSignal.timeout(SITEMAP_FETCH_TIMEOUT_MS),
+        },
+        { allowUrl: (hop) => isSameOrigin(hop, normalizedSitemapUrl) },
+      );
+      const finalUrl = fetched && normalizeUrl(fetched.url);
+      if (!fetched || !finalUrl) {
         return { nestedSitemaps: [], pageUrls: [], timedOut: false };
       }
+      const { response } = fetched;
 
       if (!response.ok) {
         return { nestedSitemaps: [], pageUrls: [], timedOut: false };
@@ -226,8 +247,9 @@ async function fetchSitemapDocumentWithRetry(sitemapUrl: string): Promise<{
 export async function discoverUrls(
   origin: string,
   maxPages = 50,
+  fetchDocument: FetchDocument = fetchWithSsrfGuard,
 ): Promise<{ urls: string[]; robotsText: string | null }> {
-  const robotsText = await fetchRobotsTxtText(origin);
+  const robotsText = await fetchRobotsTxtText(origin, fetchDocument);
   const robots = parseRobotsTxt(origin, robotsText);
 
   // Collect sitemap URLs: from robots.txt + default location
@@ -269,7 +291,10 @@ export async function discoverUrls(
         seenSitemapDocs.add(normalizedUrl);
         fetchedDocs += 1;
 
-        const result = await fetchSitemapDocumentWithRetry(normalizedUrl);
+        const result = await fetchSitemapDocumentWithRetry(
+          normalizedUrl,
+          fetchDocument,
+        );
         if (
           result.pageUrls.length === 0 &&
           result.nestedSitemaps.length === 0

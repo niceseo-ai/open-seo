@@ -24,6 +24,8 @@ export const OAUTH_STATE_TTL_MS = 30 * 60 * 1_000;
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+/** A hung token endpoint must not hold the OAuth callback request open. */
+const GOOGLE_TOKEN_TIMEOUT_MS = 15_000;
 
 export type SelfHostedGoogleOAuthIntegration = {
   providerId: string;
@@ -266,24 +268,37 @@ async function exchangeCode(input: {
   clientSecret: string;
   redirectUri: string;
 }) {
-  const response = await fetch(GOOGLE_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      code: input.code,
-      client_id: input.clientId,
-      client_secret: input.clientSecret,
-      redirect_uri: input.redirectUri,
-      grant_type: "authorization_code",
-    }),
-  });
-  if (!response.ok) {
-    throw new AppError(
-      "VALIDATION_ERROR",
-      `Google rejected the ${input.integration.displayName} authorization code.`,
-    );
+  // The body read stays inside the try: the timeout signal also aborts a
+  // token body that stalls after prompt headers, and that must map the same way.
+  try {
+    const response = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code: input.code,
+        client_id: input.clientId,
+        client_secret: input.clientSecret,
+        redirect_uri: input.redirectUri,
+        grant_type: "authorization_code",
+      }),
+      signal: AbortSignal.timeout(GOOGLE_TOKEN_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        `Google rejected the ${input.integration.displayName} authorization code.`,
+      );
+    }
+    return googleTokenResponseSchema.parse(await response.json());
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new AppError(
+        "UPSTREAM_UNAVAILABLE",
+        `Google did not answer the ${input.integration.displayName} authorization code exchange in time. Try connecting again.`,
+      );
+    }
+    throw error;
   }
-  return googleTokenResponseSchema.parse(await response.json());
 }
 
 export async function createSelfHostedGoogleAuthorizationUrl(input: {

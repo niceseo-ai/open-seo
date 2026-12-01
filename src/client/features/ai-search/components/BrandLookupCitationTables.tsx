@@ -2,6 +2,7 @@ import { useState } from "react";
 import { createColumnHelper, type Table } from "@tanstack/react-table";
 import { Link } from "@tanstack/react-router";
 import { ExternalLink, Sparkles } from "lucide-react";
+import { SafeExternalLink } from "@/client/components/SafeExternalLink";
 import { AppDataTable } from "@/client/components/table/AppDataTable";
 import { SortableHeader } from "@/client/components/table/SortableHeader";
 import { HeaderHelpLabel } from "@/client/features/keywords/components";
@@ -92,10 +93,9 @@ function PageUrlCell({
     isTargetDomain(row.domain, targetDomain);
 
   return (
-    <a
-      href={row.url}
-      target="_blank"
-      rel="noreferrer"
+    <SafeExternalLink
+      url={row.url}
+      label={row.domain ?? formatUrlForDisplay(row.url)}
       className="group block max-w-xl"
     >
       <span className="inline-flex items-center gap-1.5">
@@ -112,7 +112,7 @@ function PageUrlCell({
           {path}
         </span>
       ) : null}
-    </a>
+    </SafeExternalLink>
   );
 }
 

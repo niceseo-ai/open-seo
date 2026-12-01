@@ -56,57 +56,69 @@ function isPrivateIpv4(host: string): boolean {
   return false;
 }
 
-function parseMappedIpv4FromIpv6(host: string): string | null {
-  const normalized = normalizeHost(host);
-  if (!normalized.startsWith("::ffff:")) return null;
-
-  const mapped = normalized.slice("::ffff:".length);
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(mapped)) {
-    return mapped;
+/** Expand an IPv6 literal to its 8 16-bit groups, or null when malformed. */
+function parseIpv6Groups(value: string): number[] | null {
+  let v = normalizeHost(value);
+  // Dotted IPv4 tail (::ffff:10.0.0.5) becomes two hex groups.
+  const dotted = v.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (dotted) {
+    const o = dotted[2].split(".").map(Number);
+    if (o.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return null;
+    v = `${dotted[1]}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
   }
-
-  const segments = mapped.split(":").filter(Boolean);
-  if (segments.length !== 2) return null;
-
-  const high = Number.parseInt(segments[0], 16);
-  const low = Number.parseInt(segments[1], 16);
-  if (
-    !Number.isFinite(high) ||
-    !Number.isFinite(low) ||
-    high < 0 ||
-    high > 0xffff ||
-    low < 0 ||
-    low > 0xffff
-  ) {
-    return null;
-  }
-
-  const a = (high >> 8) & 0xff;
-  const b = high & 0xff;
-  const c = (low >> 8) & 0xff;
-  const d = low & 0xff;
-  return `${a}.${b}.${c}.${d}`;
+  const halves = v.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const fill = 8 - head.length - tail.length;
+  if (halves.length === 1 ? fill !== 0 : fill < 1) return null;
+  const groups = [
+    ...head,
+    ...Array<string>(Math.max(fill, 0)).fill("0"),
+    ...tail,
+  ];
+  const parsed = groups.map((g) =>
+    /^[0-9a-f]{1,4}$/.test(g) ? Number.parseInt(g, 16) : Number.NaN,
+  );
+  return parsed.some(Number.isNaN) ? null : parsed;
 }
 
+const groupsToIpv4 = (hi: number, lo: number) =>
+  `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+
+/** Unparseable IPv6 is treated as private: fail safe. */
 function isPrivateIpv6(host: string): boolean {
-  const value = normalizeHost(host);
-  if (value === "::1" || value === "::") return true;
-  if (value.startsWith("fc") || value.startsWith("fd")) return true;
+  const g = parseIpv6Groups(host);
+  if (!g) return true;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
+  if (g.slice(0, 7).every((x) => x === 0) && g7 <= 1) return true; // :: and ::1
+  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true; // link-local, site-local
+  if ((g0 & 0xff00) === 0xff00) return true; // multicast
+
+  const zeros5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (zeros5 && (g5 === 0xffff || g5 === 0)) {
+    return isPrivateIpv4(groupsToIpv4(g6, g7)); // ::ffff:a.b.c.d and ::a.b.c.d
+  }
   if (
-    value.startsWith("fe8") ||
-    value.startsWith("fe9") ||
-    value.startsWith("fea") ||
-    value.startsWith("feb")
+    g0 === 0x64 &&
+    g1 === 0xff9b &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0
   ) {
-    return true;
+    return isPrivateIpv4(groupsToIpv4(g6, g7)); // 64:ff9b::/96 NAT64
   }
-
-  const mappedIpv4 = parseMappedIpv4FromIpv6(value);
-  if (mappedIpv4 && isPrivateIpv4(mappedIpv4)) {
-    return true;
-  }
-
+  if (g0 === 0x2002) return isPrivateIpv4(groupsToIpv4(g1, g2)); // 6to4
   return false;
+}
+
+/** True for any loopback, private, CGNAT, link-local, metadata or reserved address. */
+export function isBlockedIpAddress(address: string): boolean {
+  return normalizeHost(address).includes(":")
+    ? isPrivateIpv6(address)
+    : isPrivateIpv4(address);
 }
 
 function isIpLiteral(host: string): boolean {
@@ -123,7 +135,7 @@ function isBlockedHost(hostname: string): boolean {
   }
 
   if (isIpLiteral(host)) {
-    return isPrivateIpv4(host) || isPrivateIpv6(host);
+    return isBlockedIpAddress(host);
   }
 
   return false;
@@ -151,10 +163,19 @@ async function resolveAddressRecords(
     },
   );
 
-  if (!response.ok) return [];
+  if (!response.ok) {
+    throw new Error(`DoH ${type} lookup failed: HTTP ${response.status}`);
+  }
 
   const body: DnsJsonResponse = await response.json();
-  if (body.Status !== 0 || !Array.isArray(body.Answer)) return [];
+  // NXDOMAIN (3) is a real "no such name" answer, and NOERROR (0) without an
+  // Answer is a real empty family (an IPv4-only host's AAAA). Anything else
+  // (SERVFAIL, REFUSED, ...) leaves the family unknown, so it is an error.
+  if (body.Status === 3) return [];
+  if (body.Status !== 0) {
+    throw new Error(`DoH ${type} lookup failed: DNS status ${body.Status}`);
+  }
+  if (!Array.isArray(body.Answer)) return [];
 
   const expectedType = type === "A" ? 1 : 28;
   return body.Answer.filter(
@@ -163,35 +184,125 @@ async function resolveAddressRecords(
   ).map((answer) => normalizeHost(answer.data));
 }
 
-async function hostnameResolvesToBlockedAddress(
+/** Resolves a hostname to its A/AAAA addresses. Injectable so tests stay offline. */
+type ResolveHostIps = (hostname: string) => Promise<string[]>;
+
+/**
+ * Default resolver: DNS-over-HTTPS via fetch, so it works on Cloudflare
+ * Workers and Node alike (no node:dns). Both A and AAAA must answer: if either
+ * lookup fails (timeout, network error, SERVFAIL), the unseen family could
+ * hold a private address, so the whole lookup throws and the caller fails
+ * closed. Only a genuine empty answer (NOERROR/NXDOMAIN) counts as "none".
+ */
+const resolveHostIpsViaDoh: ResolveHostIps = async (hostname) =>
+  (
+    await Promise.all([
+      resolveAddressRecords(hostname, "A"),
+      resolveAddressRecords(hostname, "AAAA"),
+    ])
+  ).flat();
+
+/**
+ * True unless the host is proven public: blocked when ANY resolved address is
+ * non-public, and also (fail closed) when the lookup errors or returns no
+ * addresses. The fetch that follows resolves the name again through the
+ * runtime's own resolver, which can answer differently (split-horizon or
+ * internal-only names), so "DoH could not resolve it" is never treated as safe.
+ */
+export async function hostnameResolvesToBlockedAddress(
   hostname: string,
+  resolve: ResolveHostIps = resolveHostIpsViaDoh,
 ): Promise<boolean> {
   const host = normalizeHost(hostname);
   if (!host || isIpLiteral(host)) return false;
 
   try {
-    const [v4, v6] = await Promise.all([
-      resolveAddressRecords(host, "A"),
-      resolveAddressRecords(host, "AAAA"),
-    ]);
-
-    const addresses = [...v4, ...v6];
-    if (addresses.length === 0) return false;
-
-    return addresses.some(
-      (address) => isPrivateIpv4(address) || isPrivateIpv6(address),
-    );
+    const addresses = await resolve(host);
+    return addresses.length === 0 || addresses.some(isBlockedIpAddress);
   } catch {
-    return false;
+    return true;
   }
+}
+
+/**
+ * Fetch-time SSRF guard for crawled URLs. Returns a function that resolves to
+ * true when the URL's host is safe to fetch: not a blocked name or private IP
+ * literal, and (for names) resolving only to public addresses.
+ *
+ * No verdict is cached: every call re-resolves, so a host that flips to a
+ * private address (DNS rebinding) is refused on its next fetch or redirect
+ * hop instead of riding an earlier approval.
+ *
+ * Residual window: workerd's fetch() exposes no lookup hook or connected-IP,
+ * so the runtime resolves the name again after this check. Only the runtime's
+ * network policy closes that gap at connection time — workerd defaults to
+ * public-only peers, but Miniflare (self-host `vite preview`) widens it to
+ * private, so self-host needs a host-level egress rule as well.
+ */
+export function createCrawlHostGuard(
+  resolve: ResolveHostIps = resolveHostIpsViaDoh,
+): (url: string) => Promise<boolean> {
+  return async (url) => {
+    let host: string;
+    try {
+      host = normalizeHost(new URL(url).hostname);
+    } catch {
+      return false;
+    }
+    if (isBlockedHost(host)) return false;
+    if (isIpLiteral(host)) return true;
+    return !(await hostnameResolvesToBlockedAddress(host, resolve));
+  };
+}
+
+const MAX_GUARDED_REDIRECTS = 5;
+
+/**
+ * fetch() whose redirects can never skip the SSRF guard. Redirects are
+ * followed manually, and every hop (the first one included) must pass
+ * isCrawlableUrl, `allowUrl` and a fresh DNS check BEFORE it is requested.
+ * Returns null when a hop is refused or the chain is too long; network
+ * errors propagate to the caller.
+ */
+export async function fetchWithSsrfGuard(
+  url: string,
+  init: RequestInit,
+  opts: {
+    allowUrl?: (url: string) => boolean;
+    isHostAllowed?: (url: string) => Promise<boolean>;
+  } = {},
+): Promise<{ response: Response; url: string } | null> {
+  const isHostAllowed = opts.isHostAllowed ?? createCrawlHostGuard();
+  let current = url;
+  for (let hop = 0; hop <= MAX_GUARDED_REDIRECTS; hop++) {
+    if (
+      !isCrawlableUrl(current) ||
+      (opts.allowUrl && !opts.allowUrl(current)) ||
+      !(await isHostAllowed(current))
+    ) {
+      return null;
+    }
+    const response = await fetch(current, { ...init, redirect: "manual" });
+    const location =
+      response.status >= 300 && response.status < 400
+        ? response.headers.get("location")
+        : null;
+    if (!location) return { response, url: current };
+    await response.body?.cancel();
+    try {
+      current = new URL(location, current).toString();
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
  * Synchronous SSRF check for URLs discovered mid-crawl (links, redirect
  * targets, sitemap entries). Blocks non-http(s) schemes, private/loopback IP
- * literals, and internal hostnames. DNS resolution is only performed for the
- * start URL (see normalizeAndValidateStartUrl); per-link DoH lookups would be
- * prohibitively slow.
+ * literals, and internal hostnames. It cannot resolve DNS: the DNS half runs
+ * at fetch time through createCrawlHostGuard (see crawlPage), on every fetch.
  */
 export function isCrawlableUrl(url: string): boolean {
   let parsed: URL;

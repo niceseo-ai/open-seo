@@ -2,7 +2,10 @@ import type { WorkflowStep } from "cloudflare:workers";
 import type { RobotsResult } from "@/server/lib/audit/discovery";
 import type { CrawledPageResult } from "@/server/lib/audit/types";
 import { isSameOrigin } from "@/server/lib/audit/url-utils";
-import { isCrawlableUrl } from "@/server/lib/audit/url-policy";
+import {
+  createCrawlHostGuard,
+  isCrawlableUrl,
+} from "@/server/lib/audit/url-policy";
 import { deterministicAuditRowId } from "@/server/lib/audit/ids";
 import { runPageReporters } from "@/server/lib/audit/issues/page-reporters";
 import { AuditRepository } from "@/server/features/audit/repositories/AuditRepository";
@@ -176,6 +179,9 @@ async function runCrawlChunk(
 
   const depthByUrl = new Map(claimed.map((entry) => [entry.url, entry.depth]));
   const deadlineAt = Date.now() + CHUNK_SOFT_DEADLINE_MS;
+  // One guard per chunk: DNS verdicts are cached per host for the chunk, and
+  // re-resolved on the next one so a rebinding window stays bounded.
+  const isHostAllowed = createCrawlHostGuard();
 
   // A retry means the previous attempt died mid-crawl (in production almost
   // always exceededMemory), and it is the chunk's last attempt — so it runs
@@ -220,7 +226,12 @@ async function runCrawlChunk(
   };
 
   const launch = (entry: ClaimedUrl) => {
-    const promise = crawlPage(entry.url, entry.depth, entry.inSitemap)
+    const promise = crawlPage(
+      entry.url,
+      entry.depth,
+      entry.inSitemap,
+      isHostAllowed,
+    )
       .then((page) => {
         attemptedInChunk += 1;
         batch.push(page);
