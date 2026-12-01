@@ -48,6 +48,9 @@ vi.mock(
     },
   }),
 );
+vi.mock("../repositories/aiVisibilityRunCounts", () => ({
+  admitAiVisibilityRun: async () => true,
+}));
 vi.mock("./aiVisibilityRunGuards", () => ({
   beginAiVisibilityRun: mocks.beginAiVisibilityRun,
   failRunIfActive: mocks.failRunIfActive,

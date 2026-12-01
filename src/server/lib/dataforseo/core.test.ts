@@ -4,7 +4,12 @@ vi.mock("@/server/lib/runtime-env", () => ({
   getRequiredEnvValue: vi.fn().mockResolvedValue("encoded-credentials"),
 }));
 
-import { onPageApi } from "@/server/lib/dataforseo/core";
+import {
+  aiOptimizationApi,
+  businessDataApi,
+  onPageApi,
+  serpApi,
+} from "@/server/lib/dataforseo/core";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -21,5 +26,47 @@ describe("DataForSEO OnPage transport", () => {
       code: "UPSTREAM_UNAVAILABLE",
     });
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe("DataForSEO task_post transport", () => {
+  // A 5xx, then a 200. A replay would succeed and bill the same batch twice.
+  function failOnceThenAccept() {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("upstream failure", { status: 502 }))
+      .mockResolvedValue(Response.json({ status_code: 20000, tasks: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it.each([
+    { client: "SERP", post: () => serpApi().googleOrganicTaskPost([]) },
+    {
+      client: "Business Data",
+      post: () => businessDataApi().googleReviewsTaskPost([]),
+    },
+    {
+      client: "AI Optimization",
+      post: () => aiOptimizationApi().chatGptLlmResponsesTaskPost([]),
+    },
+  ])(
+    "does not retry a $client task_post on HTTP 5xx, on a client that retries reads",
+    async ({ post }) => {
+      const fetchMock = failOnceThenAccept();
+
+      await expect(post()).rejects.toMatchObject({
+        code: "UPSTREAM_UNAVAILABLE",
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("still retries a free task_get read on HTTP 5xx", async () => {
+    const fetchMock = failOnceThenAccept();
+
+    await serpApi().googleOrganicTaskGetAdvanced("task-1");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

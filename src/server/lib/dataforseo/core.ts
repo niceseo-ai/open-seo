@@ -77,13 +77,17 @@ function createAuthenticatedFetch(
     // rather than restarting a fresh 60s budget on each attempt.
     const signal =
       init?.signal ?? AbortSignal.timeout(DATAFORSEO_REQUEST_TIMEOUT_MS);
+    const path = formatDataforseoRequestPath(url);
+    // task_post creates a billed task. A 5xx does not prove the provider
+    // skipped the charge, so no client may replay a task_post.
+    const retries = path.endsWith("/task_post") ? 0 : maxServerErrorRetries;
 
     for (let attempt = 0; ; attempt++) {
       const response = await fetch(url, { ...init, headers, signal });
       if (response.ok) return response;
 
       // Transient upstream 5xx on an idempotent read -> back off and retry.
-      if (response.status >= 500 && attempt < maxServerErrorRetries) {
+      if (response.status >= 500 && attempt < retries) {
         await new Promise((resolve) =>
           setTimeout(resolve, DATAFORSEO_RETRY_BACKOFF_MS * (attempt + 1)),
         );
@@ -91,7 +95,6 @@ function createAuthenticatedFetch(
       }
 
       const rawText = await response.text();
-      const path = formatDataforseoRequestPath(url);
       const classified = classify?.(response.status, rawText, path);
       if (classified) throw classified;
 

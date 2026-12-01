@@ -289,5 +289,5 @@ export const AiVisibilityManagementService = {
 export type AiVisibilityCheckTrigger = "manual" | "scheduled";
 
 export type AiVisibilityCheckTriggerResult =
-  | { ok: true; runId: string; outcome: "completed" | "reclaimed" }
+  | { ok: true; runId: string; outcome: "completed" | "reclaimed" | "capped" }
   | { ok: false; reason: "already_running"; blockingRunId: string | null };

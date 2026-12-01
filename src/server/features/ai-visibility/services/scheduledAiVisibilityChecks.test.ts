@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { NameBudget } from "@/server/features/ai-visibility/services/brandNameDecision";
 import { isFullSweepWeek } from "./aiVisibilitySweep";
 
 type DueConfigRow = {
@@ -14,14 +15,24 @@ type DueConfigRow = {
   organizationId: string;
 };
 
+type ClaimInput = {
+  configId: string;
+  projectId: string;
+  observedNextRunAt: string;
+  nextRunAt: string;
+};
+
 const mocks = vi.hoisted(() => ({
   getDueConfigsWithOrganization:
     vi.fn<(nowIso: string) => Promise<DueConfigRow[]>>(),
   getActivePromptsForConfig: vi.fn(),
-  claimDueConfig: vi.fn(),
+  claimDueConfig: vi.fn<(input: ClaimInput) => Promise<boolean>>(),
   updateConfig: vi.fn(),
+  countAiVisibilityRunsSince:
+    vi.fn<(sinceIso: string, configId?: string) => Promise<number>>(),
   runAiVisibilityCheck: vi.fn(),
-  runQueuedManualAiVisibilityChecks: vi.fn(),
+  runQueuedManualAiVisibilityChecks:
+    vi.fn<(budget: NameBudget) => Promise<void>>(),
   customerHasPaidPlan: vi.fn(),
   isHostedServerAuthMode: vi.fn(),
 }));
@@ -39,6 +50,15 @@ vi.mock(
       claimDueConfig: mocks.claimDueConfig,
       updateConfig: mocks.updateConfig,
     },
+  }),
+);
+vi.mock(
+  "@/server/features/ai-visibility/repositories/aiVisibilityRunCounts",
+  () => ({
+    AI_VISIBILITY_DAILY_RUN_CAP: 100,
+    MAX_RUNS_PER_CONFIG_PER_DAY: 3,
+    countAiVisibilityRunsSince: mocks.countAiVisibilityRunsSince,
+    dayAgoIso: () => new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
   }),
 );
 vi.mock(
@@ -91,6 +111,7 @@ describe("runScheduledAiVisibilityChecks", () => {
     mocks.customerHasPaidPlan.mockResolvedValue(true);
     mocks.claimDueConfig.mockResolvedValue(true);
     mocks.updateConfig.mockResolvedValue(undefined);
+    mocks.countAiVisibilityRunsSince.mockResolvedValue(0);
     mocks.runAiVisibilityCheck.mockResolvedValue({ ok: true, runId: "run_1" });
     mocks.getActivePromptsForConfig.mockResolvedValue([
       { id: "prompt_1", prompt: "best tools" },
@@ -147,6 +168,80 @@ describe("runScheduledAiVisibilityChecks", () => {
     );
     vi.useRealTimers();
   });
+
+  it("starts no paid run once the estate used its daily run cap", async () => {
+    const logError = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([dueConfig()]);
+    mocks.countAiVisibilityRunsSince.mockResolvedValue(100);
+
+    await runTick();
+
+    // Never claimed, so the config stays due for when the day frees room.
+    expect(mocks.runAiVisibilityCheck).not.toHaveBeenCalled();
+    expect(mocks.claimDueConfig).not.toHaveBeenCalled();
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_visibility_scheduler_summary",
+        stoppedByRunCap: true,
+      }),
+    );
+  });
+
+  it("stops starting runs mid-tick when the daily budget runs out", async () => {
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([
+      dueConfig(),
+      dueConfig({ id: "config_2", projectId: "project_2" }),
+    ]);
+    mocks.countAiVisibilityRunsSince.mockImplementation(
+      async (_sinceIso, configId) => (configId ? 0 : 99),
+    );
+
+    await runTick();
+
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(1);
+    expect(mocks.claimDueConfig).toHaveBeenCalledTimes(1);
+    expect(mocks.claimDueConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ configId: "config_1" }),
+    );
+  });
+
+  it("fails closed, without throwing, when the daily run count is unreadable", async () => {
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([dueConfig()]);
+    mocks.countAiVisibilityRunsSince.mockRejectedValue(
+      new Error("D1 unavailable"),
+    );
+
+    // Resolving matters: the Sam loop scheduler runs after this one.
+    await expect(runTick()).resolves.toBeUndefined();
+    expect(mocks.runAiVisibilityCheck).not.toHaveBeenCalled();
+    expect(mocks.claimDueConfig).not.toHaveBeenCalled();
+  });
+
+  it("keeps the regular slot when a failed config's run history is unreadable", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-01T12:00:00.000Z"));
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([dueConfig()]);
+    // Readable for the pre-run check, unreadable after the run failed.
+    let configReads = 0;
+    mocks.countAiVisibilityRunsSince.mockImplementation(
+      async (_sinceIso, configId) => {
+        if (configId && ++configReads > 1) throw new Error("D1 unavailable");
+        return 0;
+      },
+    );
+    mocks.runAiVisibilityCheck.mockRejectedValue(new Error("upstream failed"));
+
+    await runTick();
+
+    // The weekly slot after 2026-01-01 that follows now; no early retry.
+    expect(mocks.claimDueConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        observedNextRunAt: "2026-02-05T00:00:00.000Z",
+        nextRunAt: "2026-02-05T00:00:00.000Z",
+      }),
+    );
+    vi.useRealTimers();
+  });
 });
 
 describe("legacy weekly configs (no pulse)", () => {
@@ -170,6 +265,8 @@ describe("legacy weekly configs (no pulse)", () => {
     mocks.getActivePromptsForConfig.mockResolvedValue([
       { id: "prompt_1", prompt: "best tools" },
     ]);
+    // No runs yet today: a failed run gets the one-hour early retry.
+    mocks.countAiVisibilityRunsSince.mockResolvedValue(0);
   });
 
   async function tickAt(now: Date, overrides: Partial<DueConfigRow>) {
@@ -283,7 +380,7 @@ describe("manual queue shares the scheduled tick", () => {
     expect(mocks.runAiVisibilityCheck).toHaveBeenLastCalledWith(
       expect.objectContaining({ nameBudget: budget }),
     );
-    expect(budget.spentUsd).toBe(0.001);
+    expect(budget?.spentUsd).toBe(0.001);
   });
   it("a manual queue error does not suppress due scheduled work", async () => {
     mocks.isHostedServerAuthMode.mockResolvedValue(false);
