@@ -219,6 +219,49 @@ describe("legacy weekly configs (no pulse)", () => {
     await tickAt(weekFor("config_1", false), { scheduleInterval: "monthly" });
     expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    [
+      "throws",
+      () =>
+        mocks.runAiVisibilityCheck.mockRejectedValueOnce(
+          new Error("upstream failed"),
+        ),
+    ],
+    [
+      "is reclaimed",
+      () =>
+        mocks.runAiVisibilityCheck.mockResolvedValueOnce({
+          ok: true,
+          outcome: "reclaimed",
+        }),
+    ],
+  ])(
+    "keeps the one-hour retry when a slot-week run %s just before the week ends",
+    async (_label, failFirstRun) => {
+      // Fail 30 minutes before the slot week ends; the retry lands in the next week.
+      let slotEnd = Date.parse("2026-06-04T00:00:00.000Z");
+      while (!isFullSweepWeek("config_1", new Date(slotEnd - 1))) {
+        slotEnd += WEEK_MS;
+      }
+      const failedAt = new Date(slotEnd - 30 * 60 * 1000);
+      const retryAt = new Date(failedAt.getTime() + 60 * 60 * 1000);
+      const lastRunAt = new Date(
+        failedAt.getTime() - 4 * WEEK_MS,
+      ).toISOString();
+      failFirstRun();
+
+      await tickAt(failedAt, { nextRunAt: failedAt.toISOString(), lastRunAt });
+      expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(1);
+      expect(mocks.claimDueConfig).toHaveBeenLastCalledWith(
+        expect.objectContaining({ nextRunAt: retryAt.toISOString() }),
+      );
+
+      await tickAt(retryAt, { nextRunAt: retryAt.toISOString(), lastRunAt });
+      expect(isFullSweepWeek("config_1", retryAt)).toBe(false);
+      expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(2);
+    },
+  );
 });
 
 describe("manual queue shares the scheduled tick", () => {

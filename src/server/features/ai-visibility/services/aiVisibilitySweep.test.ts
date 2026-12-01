@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   FULL_SWEEP_EVERY_WEEKS,
-  FULL_SWEEP_MAX_AGE_DAYS,
   decideSweep,
   fullSweepSlot,
   isFullSweepWeek,
@@ -105,20 +104,16 @@ describe("decideSweep", () => {
     expect(scheduled({ lastRunAt: "not-a-date" })).toBe("full");
   });
 
-  it("treats exactly 35 days as still fresh and one millisecond older as full", () => {
-    const now = weekOn(configId, false);
-    const ageMs = FULL_SWEEP_MAX_AGE_DAYS * DAY_MS;
-    expect(
-      scheduled({
-        now,
-        lastRunAt: new Date(now.getTime() - ageMs).toISOString(),
-      }),
-    ).toBe("skip");
-    expect(
-      scheduled({
-        now,
-        lastRunAt: new Date(now.getTime() - ageMs - 1).toISOString(),
-      }),
-    ).toBe("full");
+  it("off the slot week, runs until a run has succeeded since the slot week began", () => {
+    const slotStart = weekOn(configId, true).getTime();
+    for (const weeksLater of [1, 2, 3]) {
+      const now = new Date(slotStart + weeksLater * WEEK_MS + DAY_MS);
+      expect(
+        scheduled({ now, lastRunAt: new Date(slotStart - 1).toISOString() }),
+      ).toBe("full");
+      expect(
+        scheduled({ now, lastRunAt: new Date(slotStart).toISOString() }),
+      ).toBe("skip");
+    }
   });
 });

@@ -1,16 +1,16 @@
 /**
  * Every run is a full sweep of the config's engines. The Perplexity-only
  * "pulse" was removed: it was a weekly paid call on 3 of every 4 weeks.
- * A legacy weekly config now runs only on its slot week (about once every
+ * A legacy weekly config now runs on its slot week (about once every
  * 4 weeks) and skips the others, so removing the pulse never adds spend.
+ * Off the slot week it still runs until one run has succeeded since the
+ * slot week began, so a failed or reclaimed slot run keeps its retries.
  */
 export type AiVisibilitySweepDecision = "full" | "skip";
 
 export const FULL_SWEEP_EVERY_WEEKS = 4;
-export const FULL_SWEEP_MAX_AGE_DAYS = 35;
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_AGE_MS = FULL_SWEEP_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
 /** FNV-1a 32-bit over UTF-16 code units, then a stable week bucket. */
 export function fullSweepSlot(configId: string): number {
@@ -27,11 +27,26 @@ export function isFullSweepWeek(configId: string, now: Date): boolean {
   return weekIndex % FULL_SWEEP_EVERY_WEEKS === fullSweepSlot(configId);
 }
 
-function lastRunIsStale(lastRunAt: string | null, now: Date): boolean {
-  if (lastRunAt == null) return true;
+/** Start of the latest slot week at or before `now`. */
+function latestSlotWeekStartMs(configId: string, now: Date): number {
+  const week = Math.floor(now.getTime() / WEEK_MS);
+  const weeksBack =
+    (((week - fullSweepSlot(configId)) % FULL_SWEEP_EVERY_WEEKS) +
+      FULL_SWEEP_EVERY_WEEKS) %
+    FULL_SWEEP_EVERY_WEEKS;
+  return (week - weeksBack) * WEEK_MS;
+}
+
+/** lastRunAt moves only on success, so a failed or reclaimed slot run leaves this false. */
+function sweptSinceSlotWeek(
+  configId: string,
+  lastRunAt: string | null,
+  now: Date,
+): boolean {
+  if (lastRunAt == null) return false;
   const parsed = Date.parse(lastRunAt);
-  if (Number.isNaN(parsed)) return true;
-  return now.getTime() - parsed > MAX_AGE_MS;
+  if (Number.isNaN(parsed)) return false;
+  return parsed >= latestSlotWeekStartMs(configId, now);
 }
 
 /** Decides whether a due scheduled config runs this tick. Manual runs never come here. */
@@ -42,7 +57,8 @@ export function decideSweep(input: {
   lastRunAt: string | null;
 }): AiVisibilitySweepDecision {
   if (input.scheduleInterval !== "weekly") return "full";
-  if (lastRunIsStale(input.lastRunAt, input.now)) return "full";
   if (isFullSweepWeek(input.configId, input.now)) return "full";
-  return "skip";
+  return sweptSinceSlotWeek(input.configId, input.lastRunAt, input.now)
+    ? "skip"
+    : "full";
 }
