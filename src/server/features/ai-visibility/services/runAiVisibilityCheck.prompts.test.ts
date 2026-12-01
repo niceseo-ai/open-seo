@@ -41,6 +41,7 @@ vi.mock(
     AiVisibilityRepository: {
       getActivePromptsForConfig: mocks.getActivePromptsForConfig,
       getCompletedRunsForConfig: mocks.getCompletedRunsForConfig,
+      addRunJevSpend: vi.fn(async () => true),
       updateRun: mocks.updateRun,
       updateRunIfInFlight: mocks.updateRunIfInFlight,
       updateConfig: mocks.updateConfig,

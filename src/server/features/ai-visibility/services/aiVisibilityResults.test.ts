@@ -446,3 +446,21 @@ describe("manual attempt status privacy", () => {
     expect(JSON.stringify(result)).not.toContain("private upstream data");
   });
 });
+
+describe("trend with an undecided name check", () => {
+  it("shows no brand change, not a drop, when the newer run's name check was undecided", async () => {
+    mocks.getConfigsForProject.mockResolvedValue([config]);
+    const run = { finishedAt: "2026-02-01T00:00:00.000Z", promptSetVersion: 2 };
+    mocks.getCompletedRunsForConfig.mockResolvedValue([
+      // Jev was down: 3 questions undecided, so the named count is unknown.
+      { ...run, id: "run_2", promptsWithBrand: null, promptsChecked: 2 },
+      { ...run, id: "run_1", promptsWithBrand: 4, promptsChecked: 5 },
+    ]);
+
+    const trend = await getTrend("project_1");
+    expect(trend.runs[0]?.delta).toMatchObject({
+      promptsWithBrand: null,
+      promptsChecked: -3,
+    });
+  });
+});

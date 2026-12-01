@@ -1,12 +1,14 @@
+import { nameVerdict, type NameVerdict } from "./aiVisibilityPromptResults";
 import { aiVisibilityRequestFingerprint } from "./manualAiVisibilityQueueContract";
 import { pausedScheduledSeoProjects } from "@/server/features/projects/services/scheduledSeoPauses";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
-import { textMentionsBrand } from "@/server/features/ai-search/services/brandMatch";
 import { getBrandLookup } from "@/server/features/ai-search/services/brandLookup";
 import { explorePrompt } from "@/server/features/ai-search/services/promptExplorer";
 import {
+  JEV_BUDGET_WINDOW_MS,
   WEEKLY_JEV_CAP_USD,
   gradeAnswerName,
+  type JevLedger,
   type NameBudget,
 } from "@/server/features/ai-visibility/services/brandNameDecision";
 import { askJevNamed } from "@/server/features/ai-visibility/services/jevBrandName";
@@ -40,6 +42,8 @@ type RunDetail = {
   sweep: "full";
   models: PromptExplorerModel[];
   promptsAttempted: number;
+  /** Questions left out of promptsChecked because a name check was undecided. */
+  promptsUndecided: number;
   jevSpendUsd: number;
   brandLookup: {
     fetchedAt: string;
@@ -63,16 +67,6 @@ function targetSharePct(brandLookup: BrandLookupResult): number | null {
   return entry?.sharePct ?? null;
 }
 
-function promptRowMentionsBrand(
-  results: PromptExplorerResult["results"],
-): boolean | null {
-  const flags = results
-    .map((row) => (row.status === "success" ? row.brandMentioned : null))
-    .filter((value): value is boolean => value != null);
-  if (flags.length === 0) return null;
-  return flags.some(Boolean);
-}
-
 // A provider hiccup ("model temporarily unavailable") leaves no usable answer
 // for a question. Ask once more; a retry that also fails or throws keeps the
 // first result. Each retry is one more paid call, counted in the cost note.
@@ -80,36 +74,55 @@ async function exploreWithOneRetry(
   ask: () => Promise<PromptExplorerResult>,
 ): Promise<{ explorer: PromptExplorerResult; retried: boolean }> {
   const explorer = await ask();
-  if (promptRowMentionsBrand(explorer.results) !== null) {
+  if (nameVerdict(explorer.results) !== "no_answer") {
     return { explorer, retried: false };
   }
   try {
     const retry = await ask();
-    const usable = promptRowMentionsBrand(retry.results) !== null;
+    const usable = nameVerdict(retry.results) !== "no_answer";
     return { explorer: usable ? retry : explorer, retried: true };
   } catch {
     return { explorer, retried: true };
   }
 }
 
-function countPromptsWithDefinitiveAnswer(
-  promptResults: RunDetail["prompts"],
-): number {
-  return promptResults.filter(
-    (row) => promptRowMentionsBrand(row.results) !== null,
-  ).length;
+/**
+ * promptsChecked counts decided questions only. While any question is
+ * undecided, promptsWithBrand is null (unknown), so no rate or week-over-week
+ * change is built from a partial name check: dropping the undecided ones
+ * alone would push the rate toward 100% (only literal names stay decided).
+ */
+function countPrompts(promptResults: RunDetail["prompts"]) {
+  const verdicts = promptResults.map((row) => nameVerdict(row.results));
+  const count = (verdict: NameVerdict) =>
+    verdicts.filter((v) => v === verdict).length;
+  const promptsChecked = count("named") + count("not_named");
+  const promptsUndecided = count("undecided");
+  return {
+    promptsChecked,
+    promptsUndecided,
+    promptsWithBrand:
+      promptsChecked === 0 || promptsUndecided > 0 ? null : count("named"),
+  };
 }
 
-function countPromptsWithBrand(
-  promptResults: RunDetail["prompts"],
-): number | null {
-  const withAnswer = promptResults.filter(
-    (row) => promptRowMentionsBrand(row.results) !== null,
-  );
-  if (withAnswer.length === 0) return null;
-  return withAnswer.filter(
-    (row) => promptRowMentionsBrand(row.results) === true,
-  ).length;
+/**
+ * The scheduler builds a fresh budget every tick, so on its own the "weekly"
+ * cap reset every 5 minutes. This run's row is the durable ledger: each Jev
+ * call is reserved on it before it is made, against every run started in the
+ * window, so concurrent ticks and runs that fail after a call still count.
+ */
+function runJevLedger(runId: string, capUsd: number): JevLedger {
+  return {
+    reserve: (usd) =>
+      AiVisibilityRepository.addRunJevSpend({
+        runId,
+        usd,
+        capUsd,
+        sinceIso: new Date(Date.now() - JEV_BUDGET_WINDOW_MS).toISOString(),
+      }),
+    settle: (usd) => AiVisibilityRepository.addRunJevSpend({ runId, usd }),
+  };
 }
 
 // getBrandLookup exposes no cache/paid signal, and any freshness heuristic
@@ -134,6 +147,7 @@ async function applyNameGrades(
   brand: string,
   website: string,
   budget: NameBudget,
+  ledger: JevLedger,
 ): Promise<void> {
   for (const row of results) {
     // Older fixtures omit `text`. Leave their stored flag alone.
@@ -143,14 +157,8 @@ async function applyNameGrades(
       website,
       text: row.text,
       askJev: askJevNamed,
-      // A Jev failure, full cap or open breaker keeps the old verdict exactly:
-      // the one promptExplorer already stored (citation title or hostname,
-      // then the token matcher), not the token matcher alone (Grok r2).
-      fallbackNamed:
-        typeof row.brandMentioned === "boolean"
-          ? row.brandMentioned
-          : textMentionsBrand(row.text, brand),
       budget,
+      ledger,
     });
     row.brandMentioned = grade.named;
     row.nameProbability = grade.p;
@@ -300,6 +308,7 @@ export async function executeAiVisibilityRun(input: {
           config.brand,
           project.domain ?? "",
           input.nameBudget,
+          runJevLedger(input.runId, input.nameBudget.capUsd),
         );
         promptResults.push({
           promptId: trackedPrompt.id,
@@ -320,14 +329,15 @@ export async function executeAiVisibilityRun(input: {
       }
     }
 
-    const promptsChecked = countPromptsWithDefinitiveAnswer(promptResults);
-    const promptsWithBrand = countPromptsWithBrand(promptResults);
+    const { promptsChecked, promptsUndecided, promptsWithBrand } =
+      countPrompts(promptResults);
 
     const detail: RunDetail = {
       source: "dataforseo_llm_mentions",
       sweep: "full",
       models: explorerModels,
       promptsAttempted: promptExplorerCalls,
+      promptsUndecided,
       jevSpendUsd: input.nameBudget.spentUsd - jevSpentBefore,
       brandLookup: brandLookupBlock,
       prompts: promptResults,

@@ -10,12 +10,15 @@
 export const JEV_MODEL = "typesafe/jev-1.13";
 export const JEV_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions";
 /**
- * One weekly pass over the whole client list stays at or under this. The
- * 23 Sep answers (336, 253 needing Jev) cost $0.0112, so this leaves room for
- * about 4x more clients before answers fall back to the matcher.
- * Four-engine monthly sweeps roughly double weekly answers at ~100 clients.
+ * Jev spend in any rolling 7 days (JEV_BUDGET_WINDOW_MS) stays at or under
+ * this, across the whole client list. The 23 Sep answers (336, 253 needing
+ * Jev) cost $0.0112, so this leaves room for about 4x more clients before
+ * answers are left undecided. Four-engine monthly sweeps roughly double
+ * weekly answers at ~100 clients.
  */
 export const WEEKLY_JEV_CAP_USD = 0.1;
+/** The window WEEKLY_JEV_CAP_USD covers. */
+export const JEV_BUDGET_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 /** Published Jev input price. Output tokens are not billed. */
 export const JEV_USD_PER_INPUT_TOKEN = 0.042 / 1_000_000;
 
@@ -25,10 +28,11 @@ export const NAMED_INSTRUCTIONS =
 export type NameSource = "literal" | "jev" | "matcher_fallback";
 
 export type NameGrade = {
-  named: boolean;
+  /** Null (unknown) when Jev could not decide: missing, down, capped or invalid. */
+  named: boolean | null;
   /** Null when Jev was not asked. */
   p: number | null;
-  /** True when Jev was asked and 0.1 < p < 0.9. */
+  /** True when Jev returned 0.1 < p < 0.9, or could not decide at all. */
   unsure: boolean;
   source: NameSource;
 };
@@ -38,6 +42,17 @@ export type NameBudget = {
   capUsd: number;
   /** Consecutive failed Jev calls in this pass (shared like the spend). */
   failures?: number;
+};
+
+/**
+ * Durable Jev spend shared by every worker, so concurrent passes and runs
+ * that fail after a call all count against WEEKLY_JEV_CAP_USD.
+ */
+export type JevLedger = {
+  /** Records usd only if the rolling window stays within the cap. */
+  reserve: (usd: number) => Promise<boolean>;
+  /** Records usd with no cap check: the call already happened. */
+  settle: (usd: number) => Promise<unknown>;
 };
 
 export type JevDecisionBody = {
@@ -53,8 +68,10 @@ export type JevDecisionBody = {
 };
 
 export type JevNamedAnswer = {
-  p: number;
-  costUsd: number;
+  /** null when the reply carried no usable probability. */
+  p: number | null;
+  /** null when the reply reported no usable cost: the estimate stands. */
+  costUsd: number | null;
 };
 
 const HYPHENS = /[\u2010\u2011\u2013]/g;
@@ -376,58 +393,75 @@ export function gradeFromProbability(p: number): {
   };
 }
 
-function fallbackGrade(named: boolean): NameGrade {
-  return { named, p: null, unsure: false, source: "matcher_fallback" };
+// No decision is not "not named": an outage must never read as a drop.
+function fallbackGrade(): NameGrade {
+  return { named: null, p: null, unsure: true, source: "matcher_fallback" };
 }
 
 /**
  * Literal brand string → named, and Jev is not called.
  * Otherwise ask Jev. p >= 0.5 counts as named. 0.1 < p < 0.9 is unsure.
- * A failed or over-budget call keeps the previous matcher result.
+ * A missing, failed or over-budget Jev call is undecided (named: null).
+ * The estimate is charged before the call, so a failed or invalid reply
+ * stays charged; a reported cost replaces it once the reply arrives.
  */
 export async function gradeAnswerName(input: {
   brand: string;
   website: string;
   text: string;
   askJev?: (body: JevDecisionBody) => Promise<JevNamedAnswer>;
-  fallbackNamed?: boolean;
   budget?: NameBudget;
+  ledger?: JevLedger;
 }): Promise<NameGrade> {
   if (literalBrandInAnswer(input.text, input.brand)) {
     return { named: true, p: null, unsure: false, source: "literal" };
   }
-  const fallbackNamed = input.fallbackNamed === true;
-  if (!input.askJev) return fallbackGrade(fallbackNamed);
+  if (!input.askJev) return fallbackGrade();
 
   // After MAX_JEV_FAILURES failed calls in a row (Jev down or hanging), stop
   // asking for the rest of the pass so a dead Jev costs at most 3 timeouts.
   if (input.budget && (input.budget.failures ?? 0) >= MAX_JEV_FAILURES) {
-    return fallbackGrade(fallbackNamed);
+    return fallbackGrade();
   }
   const body = jevDecisionBody(input.brand, input.website, input.text);
   const estimate = estimateJevCostUsd(body);
   if (input.budget && input.budget.spentUsd + estimate > input.budget.capUsd) {
-    return fallbackGrade(fallbackNamed);
+    return fallbackGrade();
   }
+  // An unreadable ledger is a full cap: unknown spend is spent.
+  const reserved = await input.ledger?.reserve(estimate).catch((error) => {
+    console.error("AI visibility: Jev spend ledger unreadable", error);
+    return false;
+  });
+  if (reserved === false) return fallbackGrade();
+  if (input.budget) input.budget.spentUsd += estimate;
+  const charge = async (costUsd: number | null | undefined) => {
+    const delta =
+      typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0
+        ? costUsd - estimate
+        : 0;
+    if (delta === 0) return;
+    if (input.budget) input.budget.spentUsd += delta;
+    await input.ledger?.settle(delta).catch((error: unknown) => {
+      console.error(
+        "AI visibility: Jev cost not settled; estimate kept",
+        error,
+      );
+    });
+  };
   const failed = () => {
     if (input.budget) input.budget.failures = (input.budget.failures ?? 0) + 1;
-    return fallbackGrade(fallbackNamed);
+    return fallbackGrade();
   };
 
   try {
     const answer = await input.askJev(body);
+    await charge(answer?.costUsd);
     const p = answer?.p;
     if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 1) {
       return failed();
     }
-    if (input.budget) {
-      input.budget.failures = 0;
-      const charged =
-        typeof answer.costUsd === "number" && answer.costUsd > 0
-          ? answer.costUsd
-          : estimate;
-      input.budget.spentUsd += charged;
-    }
+    if (input.budget) input.budget.failures = 0;
     const graded = gradeFromProbability(p);
     return { named: graded.named, p, unsure: graded.unsure, source: "jev" };
   } catch {

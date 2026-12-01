@@ -62,11 +62,36 @@ export type PromptResults = {
   promptSetVersion: number | null;
   rows: PromptResultRow[];
   summary: {
+    /** Questions with a decided verdict (named or not named). */
     questionsChecked: number;
     questionsWithBrand: number;
+    /** Questions no engine named while a name check was undecided. */
+    questionsUndecided: number;
     namedByModel: Record<string, number>;
+    undecidedByModel: Record<string, number>;
   };
 };
+
+export type NameVerdict = "named" | "not_named" | "undecided" | "no_answer";
+
+/**
+ * One question's verdict across its engines. An answer whose name check was
+ * undecided (brandMentioned null) beats "not named", so a Jev outage never
+ * reads as a visibility drop; it never counts as named either.
+ */
+export function nameVerdict(
+  answers: ReadonlyArray<{
+    status?: string | null;
+    brandMentioned?: boolean | null;
+  }>,
+): NameVerdict {
+  const flags = answers
+    .filter((answer) => answer.status === "success")
+    .map((answer) => answer.brandMentioned ?? null);
+  if (flags.length === 0) return "no_answer";
+  if (flags.includes(true)) return "named";
+  return flags.includes(null) ? "undecided" : "not_named";
+}
 
 function emptyRow(
   prompt: { promptId: string; prompt: string },
@@ -145,28 +170,40 @@ export function extractPromptResults(
       return results.map((result) => toRow(prompt, result));
     }) ?? [];
 
-  const checked = new Set<string>();
-  const withBrand = new Set<string>();
   const namedByModel: Record<string, number> = {};
+  const undecidedByModel: Record<string, number> = {};
   for (const row of rows) {
-    if (row.model) namedByModel[row.model] ??= 0;
-    if (row.brandMentioned === null) continue;
-    checked.add(row.promptId);
-    if (!row.brandMentioned) continue;
-    withBrand.add(row.promptId);
-    if (row.model) namedByModel[row.model] += 1;
+    if (!row.model) continue;
+    namedByModel[row.model] ??= 0;
+    undecidedByModel[row.model] ??= 0;
+    if (row.brandMentioned === true) namedByModel[row.model] += 1;
+    if (row.status === "success" && row.brandMentioned === null)
+      undecidedByModel[row.model] += 1;
   }
+  const verdicts = [...groupByPrompt(rows).values()].map(nameVerdict);
+  const count = (verdict: NameVerdict) =>
+    verdicts.filter((v) => v === verdict).length;
 
   return {
     measured: parsed !== null,
     ...run,
     rows,
     summary: {
-      questionsChecked: checked.size,
-      questionsWithBrand: withBrand.size,
+      questionsChecked: count("named") + count("not_named"),
+      questionsWithBrand: count("named"),
+      questionsUndecided: count("undecided"),
       namedByModel,
+      undecidedByModel,
     },
   };
+}
+
+function groupByPrompt(rows: PromptResultRow[]) {
+  const byPrompt = new Map<string, PromptResultRow[]>();
+  for (const row of rows) {
+    byPrompt.set(row.promptId, [...(byPrompt.get(row.promptId) ?? []), row]);
+  }
+  return byPrompt;
 }
 
 /** Summaries plus stored evidence for clients that only read text content. */
@@ -174,14 +211,17 @@ export function formatPromptResultLines(results: PromptResults): string[] {
   if (!results.measured) {
     return [`Prompt results (run ${results.runId}): not measured`];
   }
-  const byPrompt = new Map<string, PromptResultRow[]>();
-  for (const row of results.rows) {
-    byPrompt.set(row.promptId, [...(byPrompt.get(row.promptId) ?? []), row]);
-  }
-  const lines = [...byPrompt.values()].map((rows) => {
+  const lines = [...groupByPrompt(results.rows).values()].map((rows) => {
     const prompt = rows[0]?.prompt ?? "";
-    if (rows.every((row) => row.brandMentioned === null)) {
-      return `- ${prompt}: not measured`;
+    const verdict = nameVerdict(rows);
+    if (verdict === "no_answer") return `- ${prompt}: not measured`;
+    if (verdict === "undecided") {
+      const undecided = rows
+        .filter(
+          (row) => row.status === "success" && row.brandMentioned === null,
+        )
+        .map((row) => row.model ?? "unknown model");
+      return `- ${prompt}: undecided (name check unavailable for ${undecided.join(", ")})`;
     }
     const named = rows
       .filter((row) => row.brandMentioned === true)

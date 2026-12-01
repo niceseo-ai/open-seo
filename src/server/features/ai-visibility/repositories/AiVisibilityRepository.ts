@@ -23,6 +23,7 @@ import {
 import { MAX_ACTIVE_PROMPTS_PER_CONFIG } from "@/shared/ai-visibility";
 
 import { MANUAL_AI_QUEUE_PREFIX } from "@/server/features/ai-visibility/services/manualAiVisibilityQueueContract";
+import { addRunJevSpend } from "./aiVisibilityJevLedger";
 
 const DUE_CONFIGS_PER_TICK = 500;
 
@@ -484,6 +485,7 @@ export const AiVisibilityRepository = {
   getActiveRunForConfig,
   getLatestCompletedRunForConfig,
   getCompletedRunsForConfig,
+  addRunJevSpend,
   getPromptsForConfig,
   getActivePromptsForConfig,
   countActivePromptsForConfig,
