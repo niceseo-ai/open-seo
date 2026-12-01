@@ -12,7 +12,11 @@ const {
   refreshKeywordMetrics,
   getLatestResults,
 } = vi.hoisted(() => ({
-  mockEnv: {} as { AGENCY_SCORE_EXPORT_TOKEN?: string; AUTH_MODE?: string },
+  mockEnv: {} as {
+    AGENCY_SCORE_EXPORT_TOKEN?: string;
+    AGENCY_INTERNAL_WRITE_TOKEN?: string;
+    AUTH_MODE?: string;
+  },
   getProjectForOrganization: vi.fn(),
   getConfigs: vi.fn(),
   createConfig: vi.fn(),
@@ -56,6 +60,7 @@ vi.mock("@/server/features/rank-tracking/services/rankTrackingResults", () => ({
 import { handleGet, handlePost } from "./tracker";
 
 const TOKEN = "test-export-token";
+const WRITE_TOKEN = "test-write-token";
 const BASE = "http://localhost/api/internal/tracker";
 const PROJECT_ID = "project_1";
 
@@ -100,7 +105,9 @@ function post(
   });
 }
 
-const auth = { authorization: `Bearer ${TOKEN}` };
+const readAuth = { authorization: `Bearer ${TOKEN}` };
+// POSTs write or spend, so they carry the separate write token.
+const auth = { authorization: `Bearer ${WRITE_TOKEN}` };
 
 const seedBody = {
   projectId: PROJECT_ID,
@@ -120,6 +127,7 @@ function expectTrackerServicesIdle() {
 
 beforeEach(() => {
   mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+  mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = WRITE_TOKEN;
   delete mockEnv.AUTH_MODE;
   getProjectForOrganization.mockImplementation(
     async (_organizationId: string, projectId: string) => {
@@ -163,10 +171,17 @@ describe("internal tracker auth", () => {
     expectTrackerServicesIdle();
   });
 
+  it("returns 401 for the read-only export token on POST", async () => {
+    const res = await handlePost(post(seedBody, readAuth));
+    expect(res.status).toBe(401);
+    expect(getProjectForOrganization).not.toHaveBeenCalled();
+    expectTrackerServicesIdle();
+  });
+
   it("refuses both verbs with 403 under AUTH_MODE=hosted", async () => {
     mockEnv.AUTH_MODE = "hosted";
 
-    const listed = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const listed = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(listed.status).toBe(403);
     expect(await listed.json()).toEqual({ error: "unsupported_auth_mode" });
 
@@ -180,7 +195,7 @@ describe("internal tracker auth", () => {
   it("scopes ownership to delegated-local-admin under AUTH_MODE=local_noauth", async () => {
     mockEnv.AUTH_MODE = "local_noauth";
 
-    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(res.status).toBe(200);
     expect(getProjectForOrganization).toHaveBeenCalledWith(
       "delegated-local-admin",
@@ -191,7 +206,7 @@ describe("internal tracker auth", () => {
 
 describe("internal tracker ownership", () => {
   it("returns 404 when projectId is not in the resolved org", async () => {
-    const listed = await handleGet(get("?projectId=other_project", auth));
+    const listed = await handleGet(get("?projectId=other_project", readAuth));
     expect(listed.status).toBe(404);
     expect(await listed.json()).toEqual({ error: "project_not_found" });
 
@@ -209,7 +224,7 @@ describe("internal tracker handleGet", () => {
     const results = { rows: [{ keyword: "seo" }], run: null };
     getLatestResults.mockResolvedValue(results);
 
-    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(await res.json()).toEqual({
@@ -227,7 +242,7 @@ describe("internal tracker handleGet", () => {
 
   it("returns 404 when an explicit configId is not in the list", async () => {
     const res = await handleGet(
-      get(`?projectId=${PROJECT_ID}&configId=config_missing`, auth),
+      get(`?projectId=${PROJECT_ID}&configId=config_missing`, readAuth),
     );
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "config_not_found" });
@@ -237,7 +252,7 @@ describe("internal tracker handleGet", () => {
   it("returns configs empty and tracker null when none exist", async () => {
     getConfigs.mockResolvedValue([]);
 
-    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, auth));
+    const res = await handleGet(get(`?projectId=${PROJECT_ID}`, readAuth));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ configs: [], tracker: null });
     expect(getLatestResults).not.toHaveBeenCalled();

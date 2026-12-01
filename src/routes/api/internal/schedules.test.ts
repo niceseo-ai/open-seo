@@ -8,7 +8,11 @@ const {
   getAiConfigs,
   updateAiConfig,
 } = vi.hoisted(() => ({
-  mockEnv: {} as { AGENCY_SCORE_EXPORT_TOKEN?: string; AUTH_MODE?: string },
+  mockEnv: {} as {
+    AGENCY_SCORE_EXPORT_TOKEN?: string;
+    AGENCY_INTERNAL_WRITE_TOKEN?: string;
+    AUTH_MODE?: string;
+  },
   getProjectForOrganization: vi.fn(),
   getRankConfigs: vi.fn(),
   updateRankConfig: vi.fn(),
@@ -46,11 +50,14 @@ vi.mock(
 import { handleGet, handlePost } from "./schedules";
 
 const TOKEN = "test-export-token";
+const WRITE_TOKEN = "test-write-token";
 const BASE = "http://localhost/api/internal/schedules";
 const PROJECT_ID = "project_1";
 const RANK_ID = "rank_1";
 const AI_ID = "ai_1";
-const auth = { authorization: `Bearer ${TOKEN}` };
+const readAuth = { authorization: `Bearer ${TOKEN}` };
+// POSTs write, so they carry the separate write token.
+const auth = { authorization: `Bearer ${WRITE_TOKEN}` };
 
 function post(body: unknown, headers: HeadersInit = auth): Request {
   return new Request(BASE, {
@@ -72,6 +79,7 @@ const pause = (
 
 beforeEach(() => {
   mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+  mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = WRITE_TOKEN;
   delete mockEnv.AUTH_MODE;
   getProjectForOrganization.mockImplementation(
     async (_org: string, projectId: string) =>
@@ -93,6 +101,10 @@ describe("internal schedules", () => {
     expect(
       (await handlePost(pause("rank_tracker", RANK_ID, "manual", {}))).status,
     ).toBe(401);
+    expect(
+      (await handlePost(pause("rank_tracker", RANK_ID, "manual", readAuth)))
+        .status,
+    ).toBe(401);
     mockEnv.AUTH_MODE = "hosted";
     expect((await handlePost(pause("rank_tracker", RANK_ID))).status).toBe(403);
     expect(getProjectForOrganization).not.toHaveBeenCalled();
@@ -101,7 +113,7 @@ describe("internal schedules", () => {
 
   it("lists both kinds of schedule with their intervals", async () => {
     const res = await handleGet(
-      new Request(`${BASE}?projectId=${PROJECT_ID}`, { headers: auth }),
+      new Request(`${BASE}?projectId=${PROJECT_ID}`, { headers: readAuth }),
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({

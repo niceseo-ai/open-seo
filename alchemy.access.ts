@@ -101,8 +101,8 @@ export const SELFHOST_MANAGED_OAUTH_CONFIGURATION = {
  * application for `/api/internal` on each hostname with a Bypass (everyone)
  * policy. Cloudflare Access prefers the longest matching path, so browser UI
  * stays email-gated while Hermes can reach machine exports. The Worker still
- * requires `AGENCY_SCORE_EXPORT_TOKEN` on those routes — Access is not the
- * auth for them.
+ * requires `AGENCY_SCORE_EXPORT_TOKEN` (GET) or `AGENCY_INTERNAL_WRITE_TOKEN`
+ * (POST) on those routes — Access is not the auth for them.
  *
  * When `mcpServiceAuth` is set, also provisions a Service Auth (non_identity)
  * policy bound to a named service token on a more-specific `/mcp` application

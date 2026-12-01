@@ -12,40 +12,7 @@ import {
 import { GscService } from "@/server/features/gsc/services/GscService";
 import { ProjectService } from "@/server/features/projects/services/ProjectService";
 import { AppError } from "@/server/lib/errors";
-
-function timingSafeEqual(left: string, right: string): boolean {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  let difference = leftBytes.length ^ rightBytes.length;
-  const length = Math.max(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    difference |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
-  }
-  return difference === 0;
-}
-
-function extractBearer(request: Request): string | null {
-  const header = request.headers.get("authorization") ?? "";
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  return match?.[1]?.trim() || null;
-}
-
-function assertAgencyToken(request: Request): Response | null {
-  // Reusing AGENCY_SCORE_EXPORT_TOKEN is deliberate (one internal-export credential; spec forbade a new token).
-  const expected = (env as { AGENCY_SCORE_EXPORT_TOKEN?: string })
-    .AGENCY_SCORE_EXPORT_TOKEN?.trim();
-  if (!expected) {
-    return Response.json(
-      { error: "agency_score_export_disabled" },
-      { status: 503, headers: NO_STORE },
-    );
-  }
-  const token = extractBearer(request);
-  if (!token || !timingSafeEqual(token, expected)) {
-    return Response.json({ error: "unauthorized" }, { status: 401, headers: NO_STORE });
-  }
-  return null;
-}
+import { requireInternalBearer } from "@/server/lib/internal-bearer";
 
 const NO_STORE = { "cache-control": "no-store" } as const;
 
@@ -323,7 +290,7 @@ function mapSetSiteError(error: unknown, candidates: string[]): Response {
 }
 
 export async function handleGet(request: Request): Promise<Response> {
-  const denied = assertAgencyToken(request);
+  const denied = requireInternalBearer(request, "read");
   if (denied) return denied;
 
   const organizationId = resolveOrganizationId();
@@ -369,7 +336,7 @@ export async function handleGet(request: Request): Promise<Response> {
 }
 
 export async function handlePost(request: Request): Promise<Response> {
-  const denied = assertAgencyToken(request);
+  const denied = requireInternalBearer(request, "write");
   if (denied) return denied;
 
   let body: unknown;

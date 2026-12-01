@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockEnv, ingest } = vi.hoisted(() => ({
-  mockEnv: {} as { AGENCY_SCORE_EXPORT_TOKEN?: string },
+  mockEnv: {} as {
+    AGENCY_SCORE_EXPORT_TOKEN?: string;
+    AGENCY_INTERNAL_WRITE_TOKEN?: string;
+  },
   ingest: vi.fn(),
 }));
 
@@ -21,7 +24,9 @@ vi.mock("@/server/features/agency/AgencyOpsArtifactsService", () => ({
 
 import { handlePost } from "./agency-ops-artifacts";
 
-const TOKEN = "test-export-token";
+// Every request here is a POST, so TOKEN is the write token.
+const TOKEN = "test-write-token";
+const EXPORT_TOKEN = "test-export-token";
 const BASE = "http://localhost/api/internal/agency-ops-artifacts";
 
 function post(
@@ -49,28 +54,38 @@ const validBody = {
 };
 
 beforeEach(() => {
-  mockEnv.AGENCY_SCORE_EXPORT_TOKEN = TOKEN;
+  mockEnv.AGENCY_SCORE_EXPORT_TOKEN = EXPORT_TOKEN;
+  mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = TOKEN;
   ingest.mockResolvedValue({ id: "artifact_1", deduped: false });
 });
 
 describe("agency-ops-artifacts handlePost", () => {
-  it("returns 503 agency_score_export_disabled when token unset", async () => {
-    delete mockEnv.AGENCY_SCORE_EXPORT_TOKEN;
+  it("returns 503 agency_internal_write_disabled when the write token is unset", async () => {
+    delete mockEnv.AGENCY_INTERNAL_WRITE_TOKEN;
     const res = await handlePost(post(validBody));
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({
-      error: "agency_score_export_disabled",
+      error: "agency_internal_write_disabled",
     });
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
-  it("returns 503 agency_score_export_disabled when token empty", async () => {
-    mockEnv.AGENCY_SCORE_EXPORT_TOKEN = "   ";
+  it("returns 503 agency_internal_write_disabled when the write token is empty", async () => {
+    mockEnv.AGENCY_INTERNAL_WRITE_TOKEN = "   ";
     const res = await handlePost(post(validBody));
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({
-      error: "agency_score_export_disabled",
+      error: "agency_internal_write_disabled",
     });
+  });
+
+  it("returns 401 for the read-only export token", async () => {
+    const res = await handlePost(
+      post(validBody, { authorization: `Bearer ${EXPORT_TOKEN}` }),
+    );
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "unauthorized" });
+    expect(ingest).not.toHaveBeenCalled();
   });
 
   it("returns 401 when bearer is missing", async () => {
