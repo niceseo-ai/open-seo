@@ -1,6 +1,7 @@
 import { runQueuedManualAiVisibilityChecks } from "./manualAiVisibilityQueue";
 import { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
 import { reconcileStaleAiVisibilityRuns } from "@/server/features/ai-visibility/services/aiVisibilityReconciler";
+import { decideSweep } from "@/server/features/ai-visibility/services/aiVisibilitySweep";
 import { WEEKLY_JEV_CAP_USD } from "@/server/features/ai-visibility/services/brandNameDecision";
 import { runAiVisibilityCheck } from "@/server/features/ai-visibility/services/runAiVisibilityCheck";
 import { customerHasPaidPlan } from "@/server/billing/subscription";
@@ -49,6 +50,7 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
   let started = 0;
   let skippedFree = 0;
   let skippedNoPrompts = 0;
+  let skippedOffWeek = 0;
   let alreadyRunning = 0;
   let planCheckErrors = 0;
   let runErrors = 0;
@@ -62,6 +64,24 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
 
       const observedNextRunAt = config.nextRunAt;
       const nextRunAt = computeNextRunAt(interval, observedNextRunAt);
+
+      // Legacy weekly rows run a full sweep on their slot week only (no pulse).
+      const sweep = decideSweep({
+        scheduleInterval: interval,
+        configId: config.id,
+        now: new Date(),
+        lastRunAt: config.lastRunAt,
+      });
+      if (sweep === "skip") {
+        const claimed = await AiVisibilityRepository.claimDueConfig({
+          configId: config.id,
+          projectId: config.projectId,
+          observedNextRunAt,
+          nextRunAt,
+        });
+        if (claimed) skippedOffWeek++;
+        continue;
+      }
 
       const activePrompts =
         await AiVisibilityRepository.getActivePromptsForConfig(config.id);
@@ -181,6 +201,7 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
     started,
     skippedFree,
     skippedNoPrompts,
+    skippedOffWeek,
     alreadyRunning,
     planCheckErrors,
     runErrors,

@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   FULL_SWEEP_EVERY_WEEKS,
-  FULL_SWEEP_MAX_AGE_DAYS,
   decideSweep,
-  findReusableLookup,
   fullSweepSlot,
   isFullSweepWeek,
 } from "./aiVisibilitySweep";
@@ -17,17 +15,8 @@ function weekOn(configId: string, full: boolean): Date {
     const candidate = new Date(start + i * WEEK_MS);
     if (isFullSweepWeek(configId, candidate) === full) return candidate;
   }
-  throw new Error(`no ${full ? "full" : "pulse"} week for ${configId}`);
+  throw new Error(`no ${full ? "full" : "off"} week for ${configId}`);
 }
-
-const freshLookup = {
-  fetchedAt: "2026-01-01T00:00:00.000Z",
-  totalMentions: 4,
-  partialMentions: false,
-  shareOfVoicePct: 10,
-  perPlatform: [],
-  topCitedSources: [],
-};
 
 describe("fullSweepSlot", () => {
   it("is stable for the same id and stays inside 0..3", () => {
@@ -74,138 +63,57 @@ describe("decideSweep", () => {
   function scheduled(overrides: {
     now?: Date;
     scheduleInterval?: string;
-    lastFreshLookupAt?: string | null;
-    trigger?: "manual" | "scheduled";
+    lastRunAt?: string | null;
   }) {
     const now = overrides.now ?? weekOn(configId, false);
     return decideSweep({
-      trigger: overrides.trigger ?? "scheduled",
       scheduleInterval: overrides.scheduleInterval ?? "weekly",
       configId,
       now,
-      lastFreshLookupAt:
-        overrides.lastFreshLookupAt === undefined
+      lastRunAt:
+        overrides.lastRunAt === undefined
           ? new Date(now.getTime() - 2 * DAY_MS).toISOString()
-          : overrides.lastFreshLookupAt,
+          : overrides.lastRunAt,
     });
   }
 
-  it("returns full for a manual trigger even on a pulse week with a fresh lookup", () => {
-    expect(scheduled({ trigger: "manual" })).toBe("full");
+  it("never returns pulse: every week over a year is full or skip", () => {
+    const start = weekOn(configId, true);
+    const seen = new Set<string>();
+    for (let i = 0; i < 52; i++) {
+      seen.add(scheduled({ now: new Date(start.getTime() + i * WEEK_MS) }));
+    }
+    expect(seen).toEqual(new Set(["full", "skip"]));
   });
 
-  it("returns full when the schedule is not weekly", () => {
+  it("returns full for monthly configs and any non-weekly value", () => {
     expect(scheduled({ scheduleInterval: "monthly" })).toBe("full");
     expect(scheduled({ scheduleInterval: "manual" })).toBe("full");
   });
 
-  it("returns full when there is no fresh lookup or the date cannot be parsed", () => {
-    expect(scheduled({ lastFreshLookupAt: null })).toBe("full");
-    expect(scheduled({ lastFreshLookupAt: "not-a-date" })).toBe("full");
+  it("runs a legacy weekly config on its slot week and skips the other three", () => {
+    const start = weekOn(configId, true);
+    const decisions = [0, 1, 2, 3, 4].map((i) =>
+      scheduled({ now: new Date(start.getTime() + i * WEEK_MS) }),
+    );
+    expect(decisions).toEqual(["full", "skip", "skip", "skip", "full"]);
   });
 
-  it("treats exactly 35 days as still fresh and one millisecond older as full", () => {
-    const now = weekOn(configId, false);
-    const ageMs = FULL_SWEEP_MAX_AGE_DAYS * DAY_MS;
-    expect(
-      scheduled({
-        now,
-        lastFreshLookupAt: new Date(now.getTime() - ageMs).toISOString(),
-      }),
-    ).toBe("pulse");
-    expect(
-      scheduled({
-        now,
-        lastFreshLookupAt: new Date(now.getTime() - ageMs - 1).toISOString(),
-      }),
-    ).toBe("full");
+  it("returns full off the slot week when there is no last run or it cannot be parsed", () => {
+    expect(scheduled({ lastRunAt: null })).toBe("full");
+    expect(scheduled({ lastRunAt: "not-a-date" })).toBe("full");
   });
 
-  it("returns full on the config's slot week and pulse on the other weeks", () => {
-    expect(scheduled({ now: weekOn(configId, true) })).toBe("full");
-    expect(scheduled({ now: weekOn(configId, false) })).toBe("pulse");
-  });
-});
-
-describe("findReusableLookup", () => {
-  it("returns the newest fresh lookup and skips reused, invalid, and legacy-bad rows", () => {
-    const fresh = { ...freshLookup, fetchedAt: "2026-02-01T00:00:00.000Z" };
-    const found = findReusableLookup([
-      {
-        id: "reused",
-        detail: JSON.stringify({
-          brandLookup: { ...fresh, reusedFromRunId: "older", reused: true },
-        }),
-      },
-      { id: "bad-json", detail: "{not json" },
-      { id: "null-detail", detail: null },
-      { id: "no-lookup", detail: JSON.stringify({ prompts: [] }) },
-      {
-        id: "bad-fetched",
-        detail: JSON.stringify({ brandLookup: { fetchedAt: 1 } }),
-      },
-      {
-        id: "array-lookup",
-        detail: JSON.stringify({ brandLookup: [fresh] }),
-      },
-      { id: "fresh", detail: JSON.stringify({ brandLookup: fresh }) },
-      {
-        id: "older",
-        detail: JSON.stringify({
-          brandLookup: {
-            ...freshLookup,
-            fetchedAt: "2025-01-01T00:00:00.000Z",
-          },
-        }),
-      },
-    ]);
-
-    expect(found).toEqual({
-      runId: "fresh",
-      fetchedAt: fresh.fetchedAt,
-      brandLookup: fresh,
-    });
-  });
-
-  it("accepts a legacy fresh lookup that has no reuse fields", () => {
-    const found = findReusableLookup([
-      { id: "legacy", detail: JSON.stringify({ brandLookup: freshLookup }) },
-    ]);
-    expect(found?.runId).toBe("legacy");
-    expect(found?.brandLookup.reusedFromRunId).toBeUndefined();
-  });
-
-  it("skips a lookup that is missing fields a full sweep always writes", () => {
-    const { perPlatform: _dropped, ...withoutPlatforms } = freshLookup;
-    expect(
-      findReusableLookup([
-        {
-          id: "broken",
-          detail: JSON.stringify({ brandLookup: withoutPlatforms }),
-        },
-        {
-          id: "bad_mentions",
-          detail: JSON.stringify({
-            brandLookup: { ...freshLookup, totalMentions: "4" },
-          }),
-        },
-        { id: "good", detail: JSON.stringify({ brandLookup: freshLookup }) },
-      ]),
-    ).toMatchObject({ runId: "good" });
-  });
-
-  it("returns null when every row is reused or unreadable", () => {
-    expect(
-      findReusableLookup([
-        {
-          id: "reused",
-          detail: JSON.stringify({
-            brandLookup: { ...freshLookup, reusedFromRunId: "old" },
-          }),
-        },
-        { id: "empty", detail: null },
-      ]),
-    ).toBeNull();
-    expect(findReusableLookup([])).toBeNull();
+  it("off the slot week, runs until a run has succeeded since the slot week began", () => {
+    const slotStart = weekOn(configId, true).getTime();
+    for (const weeksLater of [1, 2, 3]) {
+      const now = new Date(slotStart + weeksLater * WEEK_MS + DAY_MS);
+      expect(
+        scheduled({ now, lastRunAt: new Date(slotStart - 1).toISOString() }),
+      ).toBe("full");
+      expect(
+        scheduled({ now, lastRunAt: new Date(slotStart).toISOString() }),
+      ).toBe("skip");
+    }
   });
 });

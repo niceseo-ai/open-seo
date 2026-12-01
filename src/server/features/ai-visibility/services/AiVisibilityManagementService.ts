@@ -70,7 +70,7 @@ async function createConfig(input: {
 
   await assertNoOtherActiveConfig(input.projectId);
 
-  const scheduleInterval = input.scheduleInterval ?? "weekly";
+  const scheduleInterval = input.scheduleInterval ?? "manual";
   const nextRunAt = scheduleNextRunAt(scheduleInterval);
   const platforms = JSON.stringify(
     input.platforms?.length

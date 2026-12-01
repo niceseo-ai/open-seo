@@ -21,7 +21,7 @@ export const createAiVisibilityConfigSchema = z.object({
     .max(5)
     .default([]),
   platforms: z.array(platformSchema).min(1).default(["chat_gpt", "google"]),
-  scheduleInterval: scheduleIntervalSchema.default("weekly"),
+  scheduleInterval: scheduleIntervalSchema.default("manual"),
 });
 
 export const updateAiVisibilityConfigSchema = z.object({
@@ -78,7 +78,7 @@ export type AiVisibilityRunStatus =
   | "completed"
   | "failed";
 
-/** full and pulse are written by the sweep. legacy is a run from before that. */
+/** Every new run writes full. pulse is history from the removed Perplexity-only sweep; legacy predates both. */
 export type AiVisibilityRunSweep = "full" | "pulse" | "legacy";
 
 export type AiVisibilityAttemptSummary = {

@@ -1,21 +1,16 @@
-import type {
-  BrandLookupResult,
-  PromptExplorerModel,
-} from "@/types/schemas/ai-search";
-
-export type AiVisibilitySweep = "full" | "pulse";
+/**
+ * Every run is a full sweep of the config's engines. The Perplexity-only
+ * "pulse" was removed: it was a weekly paid call on 3 of every 4 weeks.
+ * A legacy weekly config now runs on its slot week (about once every
+ * 4 weeks) and skips the others, so removing the pulse never adds spend.
+ * Off the slot week it still runs until one run has succeeded since the
+ * slot week began, so a failed or reclaimed slot run keeps its retries.
+ */
+export type AiVisibilitySweepDecision = "full" | "skip";
 
 export const FULL_SWEEP_EVERY_WEEKS = 4;
-export const FULL_SWEEP_MAX_AGE_DAYS = 35;
-
-export const PULSE_MODELS: PromptExplorerModel[] = ["perplexity"];
-
-export const PULSE_MODEL_NAMES: Partial<Record<PromptExplorerModel, string>> = {
-  perplexity: "sonar",
-};
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_AGE_MS = FULL_SWEEP_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
 /** FNV-1a 32-bit over UTF-16 code units, then a stable week bucket. */
 export function fullSweepSlot(configId: string): number {
@@ -32,91 +27,38 @@ export function isFullSweepWeek(configId: string, now: Date): boolean {
   return weekIndex % FULL_SWEEP_EVERY_WEEKS === fullSweepSlot(configId);
 }
 
-function lookupForcesFullSweep(
-  lastFreshLookupAt: string | null,
-  now: Date,
-): boolean {
-  if (lastFreshLookupAt == null) return true;
-  const parsed = Date.parse(lastFreshLookupAt);
-  if (Number.isNaN(parsed)) return true;
-  return now.getTime() - parsed > MAX_AGE_MS;
+/** Start of the latest slot week at or before `now`. */
+function latestSlotWeekStartMs(configId: string, now: Date): number {
+  const week = Math.floor(now.getTime() / WEEK_MS);
+  const weeksBack =
+    (((week - fullSweepSlot(configId)) % FULL_SWEEP_EVERY_WEEKS) +
+      FULL_SWEEP_EVERY_WEEKS) %
+    FULL_SWEEP_EVERY_WEEKS;
+  return (week - weeksBack) * WEEK_MS;
 }
 
+/** lastRunAt moves only on success, so a failed or reclaimed slot run leaves this false. */
+function sweptSinceSlotWeek(
+  configId: string,
+  lastRunAt: string | null,
+  now: Date,
+): boolean {
+  if (lastRunAt == null) return false;
+  const parsed = Date.parse(lastRunAt);
+  if (Number.isNaN(parsed)) return false;
+  return parsed >= latestSlotWeekStartMs(configId, now);
+}
+
+/** Decides whether a due scheduled config runs this tick. Manual runs never come here. */
 export function decideSweep(input: {
-  trigger: "manual" | "scheduled";
   scheduleInterval: string;
   configId: string;
   now: Date;
-  lastFreshLookupAt: string | null;
-}): AiVisibilitySweep {
-  if (input.trigger === "manual") return "full";
+  lastRunAt: string | null;
+}): AiVisibilitySweepDecision {
   if (input.scheduleInterval !== "weekly") return "full";
-  if (lookupForcesFullSweep(input.lastFreshLookupAt, input.now)) return "full";
   if (isFullSweepWeek(input.configId, input.now)) return "full";
-  return "pulse";
-}
-
-/** Brand-lookup block stored on a completed run's detail JSON. */
-export type StoredBrandLookup = {
-  fetchedAt: string;
-  totalMentions: number | null;
-  partialMentions: boolean;
-  shareOfVoicePct: number | null;
-  perPlatform: BrandLookupResult["perPlatform"];
-  topCitedSources: BrandLookupResult["topPages"];
-  reused?: boolean;
-  reusedFromRunId?: string;
-};
-
-function numberOrNull(value: unknown): boolean {
-  return value === null || typeof value === "number";
-}
-
-function freshLookupFromDetail(
-  detail: string | null,
-): StoredBrandLookup | null {
-  if (!detail) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(detail);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object") return null;
-  const brandLookup = (parsed as { brandLookup?: unknown }).brandLookup;
-  if (
-    !brandLookup ||
-    typeof brandLookup !== "object" ||
-    Array.isArray(brandLookup)
-  ) {
-    return null;
-  }
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- non-array object checked above; each field is checked below
-  const record = brandLookup as Record<string, unknown>;
-  if (typeof record.fetchedAt !== "string") return null;
-  // A pulse copies these into run columns, so require what a full sweep writes.
-  if (
-    !numberOrNull(record.totalMentions) ||
-    !numberOrNull(record.shareOfVoicePct) ||
-    typeof record.partialMentions !== "boolean" ||
-    !Array.isArray(record.perPlatform) ||
-    !Array.isArray(record.topCitedSources)
-  ) {
-    return null;
-  }
-  // A reused block points at an older fetch. Only a fresh lookup can be reused.
-  if (typeof record.reusedFromRunId === "string") return null;
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- every StoredBrandLookup field is checked above
-  return brandLookup as StoredBrandLookup;
-}
-
-export function findReusableLookup(
-  runs: Array<{ id: string; detail: string | null }>,
-): { runId: string; fetchedAt: string; brandLookup: StoredBrandLookup } | null {
-  for (const run of runs) {
-    const brandLookup = freshLookupFromDetail(run.detail);
-    if (!brandLookup) continue;
-    return { runId: run.id, fetchedAt: brandLookup.fetchedAt, brandLookup };
-  }
-  return null;
+  return sweptSinceSlotWeek(input.configId, input.lastRunAt, input.now)
+    ? "skip"
+    : "full";
 }
