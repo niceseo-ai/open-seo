@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { isFullSweepWeek } from "./aiVisibilitySweep";
 
 type DueConfigRow = {
   id: string;
@@ -9,6 +10,7 @@ type DueConfigRow = {
   scheduleInterval: "weekly" | "monthly" | "manual";
   promptSetVersion: number;
   nextRunAt: string | null;
+  lastRunAt: string | null;
   organizationId: string;
 };
 
@@ -68,6 +70,7 @@ function dueConfig(overrides: Partial<DueConfigRow> = {}): DueConfigRow {
     scheduleInterval: "weekly",
     promptSetVersion: 1,
     nextRunAt: "2026-01-01T00:00:00.000Z",
+    lastRunAt: null,
     organizationId: "org_1",
     ...overrides,
   };
@@ -143,6 +146,78 @@ describe("runScheduledAiVisibilityChecks", () => {
       }),
     );
     vi.useRealTimers();
+  });
+});
+
+describe("legacy weekly configs (no pulse)", () => {
+  const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+  function weekFor(configId: string, slot: boolean): Date {
+    const start = Date.parse("2026-06-01T12:00:00.000Z");
+    for (let i = 0; i < 8; i++) {
+      const candidate = new Date(start + i * WEEK_MS);
+      if (isFullSweepWeek(configId, candidate) === slot) return candidate;
+    }
+    throw new Error(`no ${slot ? "slot" : "off"} week for ${configId}`);
+  }
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    mocks.isHostedServerAuthMode.mockResolvedValue(false);
+    mocks.claimDueConfig.mockResolvedValue(true);
+    mocks.runAiVisibilityCheck.mockResolvedValue({ ok: true, runId: "run_1" });
+    mocks.getActivePromptsForConfig.mockResolvedValue([
+      { id: "prompt_1", prompt: "best tools" },
+    ]);
+  });
+
+  async function tickAt(now: Date, overrides: Partial<DueConfigRow>) {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const lastRunAt = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    mocks.getDueConfigsWithOrganization.mockResolvedValue([
+      dueConfig({ lastRunAt: lastRunAt.toISOString(), ...overrides }),
+    ]);
+    try {
+      await runTick();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("advances a weekly config off its slot week with zero engine calls", async () => {
+    await tickAt(weekFor("config_1", false), {});
+
+    expect(mocks.runAiVisibilityCheck).not.toHaveBeenCalled();
+    expect(mocks.claimDueConfig).toHaveBeenCalledTimes(1);
+    expect(mocks.claimDueConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        configId: "config_1",
+        observedNextRunAt: "2026-01-01T00:00:00.000Z",
+      }),
+    );
+  });
+
+  it("runs a weekly config on its slot week", async () => {
+    await tickAt(weekFor("config_1", true), {});
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs a weekly config off its slot week when its last run is stale or missing", async () => {
+    const now = weekFor("config_1", false);
+    await tickAt(now, { lastRunAt: null });
+    await tickAt(now, {
+      lastRunAt: new Date(
+        now.getTime() - 36 * 24 * 60 * 60 * 1000,
+      ).toISOString(),
+    });
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs a monthly config whatever the week", async () => {
+    await tickAt(weekFor("config_1", false), { scheduleInterval: "monthly" });
+    expect(mocks.runAiVisibilityCheck).toHaveBeenCalledTimes(1);
   });
 });
 

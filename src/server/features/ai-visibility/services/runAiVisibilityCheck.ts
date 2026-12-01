@@ -10,14 +10,6 @@ import {
   type NameBudget,
 } from "@/server/features/ai-visibility/services/brandNameDecision";
 import { askJevNamed } from "@/server/features/ai-visibility/services/jevBrandName";
-import {
-  decideSweep,
-  findReusableLookup,
-  PULSE_MODEL_NAMES,
-  PULSE_MODELS,
-  type AiVisibilitySweep,
-  type StoredBrandLookup,
-} from "@/server/features/ai-visibility/services/aiVisibilitySweep";
 import { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
 import {
   AiVisibilityManagementService,
@@ -45,7 +37,7 @@ import type {
 
 type RunDetail = {
   source: "dataforseo_llm_mentions";
-  sweep: AiVisibilitySweep;
+  sweep: "full";
   models: PromptExplorerModel[];
   promptsAttempted: number;
   jevSpendUsd: number;
@@ -56,8 +48,6 @@ type RunDetail = {
     shareOfVoicePct: number | null;
     perPlatform: BrandLookupResult["perPlatform"];
     topCitedSources: BrandLookupResult["topPages"];
-    reused?: boolean;
-    reusedFromRunId?: string;
   };
   prompts: Array<{
     promptId: string;
@@ -126,20 +116,12 @@ function countPromptsWithBrand(
 // mislabels in one direction or the other — say so honestly in both cases.
 function buildCostNote(input: {
   promptExplorerCalls: number;
-  sweep: AiVisibilitySweep;
   models: PromptExplorerModel[];
-  reusedFromRunId?: string;
 }): string {
   const promptPart =
     input.promptExplorerCalls === 0
       ? null
       : `${input.promptExplorerCalls} prompt check(s): fresh (cache skipped)`;
-  if (input.sweep === "pulse") {
-    const engines =
-      input.models.length === 0 ? "no prompt engines" : "perplexity sonar";
-    const prefix = `pulse (${engines}); brand lookup reused from run ${input.reusedFromRunId ?? ""}`;
-    return promptPart ? `${prefix}; ${promptPart}` : prefix;
-  }
   const prefix = `full sweep (${input.models.length} engine(s): ${input.models.join(", ")})`;
   const brandLabel = "brand lookup cache/paid uncertain";
   return promptPart
@@ -175,17 +157,6 @@ async function applyNameGrades(
     row.nameUnsure = grade.unsure;
     row.nameSource = grade.source;
   }
-}
-
-function reusedBrandLookup(reusable: {
-  runId: string;
-  brandLookup: StoredBrandLookup;
-}): RunDetail["brandLookup"] {
-  return {
-    ...reusable.brandLookup,
-    reused: true,
-    reusedFromRunId: reusable.runId,
-  };
 }
 
 export async function executeAiVisibilityRun(input: {
@@ -258,35 +229,7 @@ export async function executeAiVisibilityRun(input: {
   }
 
   try {
-    let reusable: ReturnType<typeof findReusableLookup> = null;
-    try {
-      const priorRuns = await AiVisibilityRepository.getCompletedRunsForConfig(
-        input.configId,
-        8,
-      );
-      reusable = findReusableLookup(priorRuns);
-    } catch (error) {
-      console.warn(
-        `AI visibility: prior runs unavailable for ${input.configId}; running a full sweep`,
-        error,
-      );
-      reusable = null;
-    }
-    const decided = decideSweep({
-      trigger: input.trigger,
-      scheduleInterval: config.scheduleInterval,
-      configId: input.configId,
-      now: new Date(),
-      lastFreshLookupAt: reusable?.fetchedAt ?? null,
-    });
-    const sweep: AiVisibilitySweep =
-      decided === "pulse" && reusable ? "pulse" : "full";
-    const configuredModels = promptExplorerModelsForPlatforms(platforms);
-    // A config with no prompt engines (mentions only) stays prompt-free on pulses.
-    const explorerModels =
-      sweep === "pulse" && configuredModels.length > 0
-        ? PULSE_MODELS
-        : configuredModels;
+    const explorerModels = promptExplorerModelsForPlatforms(platforms);
 
     let promptExplorerCalls = 0;
     let promptRetries = 0;
@@ -294,33 +237,28 @@ export async function executeAiVisibilityRun(input: {
     // stores only what it spent itself.
     const jevSpentBefore = input.nameBudget.spentUsd;
 
-    let brandLookupBlock: RunDetail["brandLookup"];
-    if (sweep === "pulse" && reusable) {
-      brandLookupBlock = reusedBrandLookup(reusable);
-    } else {
-      const brandLookup = await getBrandLookup(
-        {
-          projectId: input.projectId,
-          query: config.brand,
-          competitors,
-          locationCode: project.locationCode,
-          languageCode: project.languageCode,
-        },
-        input.billingCustomer,
-      );
-      const filteredPlatformRows = brandLookup.perPlatform.filter((row) =>
-        lookupPlatforms.includes(row.platform),
-      );
-      const mentionsSum = sumMentionsForPlatforms(brandLookup, lookupPlatforms);
-      brandLookupBlock = {
-        fetchedAt: brandLookup.fetchedAt,
-        totalMentions: mentionsSum.total,
-        partialMentions: mentionsSum.partialMentions,
-        shareOfVoicePct: targetSharePct(brandLookup),
-        perPlatform: filteredPlatformRows,
-        topCitedSources: brandLookup.topPages.slice(0, 10),
-      };
-    }
+    const brandLookup = await getBrandLookup(
+      {
+        projectId: input.projectId,
+        query: config.brand,
+        competitors,
+        locationCode: project.locationCode,
+        languageCode: project.languageCode,
+      },
+      input.billingCustomer,
+    );
+    const filteredPlatformRows = brandLookup.perPlatform.filter((row) =>
+      lookupPlatforms.includes(row.platform),
+    );
+    const mentionsSum = sumMentionsForPlatforms(brandLookup, lookupPlatforms);
+    const brandLookupBlock: RunDetail["brandLookup"] = {
+      fetchedAt: brandLookup.fetchedAt,
+      totalMentions: mentionsSum.total,
+      partialMentions: mentionsSum.partialMentions,
+      shareOfVoicePct: targetSharePct(brandLookup),
+      perPlatform: filteredPlatformRows,
+      topCitedSources: brandLookup.topPages.slice(0, 10),
+    };
     const promptResults: RunDetail["prompts"] = [];
     // Up to 10 prompts, each explorePrompt call isolated in try/catch so one
     // failure cannot abort the run. Models for one prompt run in parallel
@@ -349,9 +287,6 @@ export async function executeAiVisibilityRun(input: {
               models: explorerModels,
               highlightBrand: config.brand,
               webSearch: true,
-              ...(sweep === "pulse"
-                ? { modelNameOverrides: PULSE_MODEL_NAMES }
-                : {}),
             },
             input.billingCustomer,
             // A tracker run must measure today's answers, never replay one
@@ -390,7 +325,7 @@ export async function executeAiVisibilityRun(input: {
 
     const detail: RunDetail = {
       source: "dataforseo_llm_mentions",
-      sweep,
+      sweep: "full",
       models: explorerModels,
       promptsAttempted: promptExplorerCalls,
       jevSpendUsd: input.nameBudget.spentUsd - jevSpentBefore,
@@ -411,9 +346,7 @@ export async function executeAiVisibilityRun(input: {
         detail: JSON.stringify(detail),
         costNote: buildCostNote({
           promptExplorerCalls: promptExplorerCalls + promptRetries,
-          sweep,
           models: explorerModels,
-          reusedFromRunId: reusable?.runId,
         }),
       },
       { requireRunning: true },

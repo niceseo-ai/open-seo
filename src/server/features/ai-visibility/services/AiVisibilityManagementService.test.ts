@@ -127,6 +127,51 @@ describe("AiVisibilityManagementService", () => {
     );
   });
 
+  it("defaults a new config to a manual schedule with no next run", async () => {
+    mocks.getConfigByProjectBrand.mockResolvedValue(null);
+
+    await AiVisibilityManagementService.createConfig({
+      projectId: "project_1",
+      brand: "Acme",
+    });
+
+    expect(mocks.createConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ scheduleInterval: "manual", nextRunAt: null }),
+    );
+  });
+
+  it("defaults a reactivated config to a manual schedule", async () => {
+    mocks.getConfigByProjectBrand.mockResolvedValue({
+      ...config,
+      isActive: false,
+    });
+
+    await AiVisibilityManagementService.createConfig({
+      projectId: "project_1",
+      brand: "Acme",
+    });
+
+    expect(mocks.updateConfig).toHaveBeenCalledWith(
+      "config_1",
+      "project_1",
+      expect.objectContaining({ scheduleInterval: "manual", nextRunAt: null }),
+    );
+  });
+
+  it("keeps an explicit weekly schedule", async () => {
+    mocks.getConfigByProjectBrand.mockResolvedValue(null);
+
+    await AiVisibilityManagementService.createConfig({
+      projectId: "project_1",
+      brand: "Acme",
+      scheduleInterval: "weekly",
+    });
+
+    expect(mocks.createConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ scheduleInterval: "weekly" }),
+    );
+  });
+
   it("refuses a second active tracker under a different brand spelling", async () => {
     mocks.getConfigByProjectBrand.mockResolvedValue(null);
     mocks.getConfigsForProject.mockResolvedValue([

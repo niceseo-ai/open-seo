@@ -117,6 +117,7 @@ async function getDueConfigsWithOrganization(nowIso: string) {
       scheduleInterval: aiVisibilityConfigs.scheduleInterval,
       promptSetVersion: aiVisibilityConfigs.promptSetVersion,
       nextRunAt: aiVisibilityConfigs.nextRunAt,
+      lastRunAt: aiVisibilityConfigs.lastRunAt,
       organizationId: projects.organizationId,
     })
     .from(aiVisibilityConfigs)
