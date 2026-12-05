@@ -101,7 +101,8 @@ function normalizeAdsKeyword(
 // a local request runs both calls and merges: local volume from Google Ads,
 // national KD / intent from Labs. National volume is never silently shown for
 // a local request — keywords Google Ads doesn't return keep KD / intent but
-// null volume / CPC.
+// null volume / CPC. `googleAdsOnly` skips the Labs call (one Search Volume
+// request; KD / intent stay null), including for keywords Ads collapses away.
 export async function fetchKeywordMetricsForList(
   client: KeywordMetricsClient,
   params: {
@@ -111,9 +112,12 @@ export async function fetchKeywordMetricsForList(
     creditFeature: CreditFeature;
     includeClickstreamData?: boolean;
     locationName?: string;
+    /** One Google Ads Search Volume call. Skips Labs, so KD and intent stay null. */
+    googleAdsOnly?: boolean;
   },
 ): Promise<KeywordMetricRow[]> {
   const useGoogleAds =
+    params.googleAdsOnly === true ||
     getKeywordDataProvider(params.locationCode) === "google_ads";
   const rows: KeywordMetricRow[] = [];
 
@@ -153,11 +157,12 @@ export async function fetchKeywordMetricsForList(
           languageCode: params.languageCode,
           creditFeature: params.creditFeature,
         }),
+        // mergeLocalAndNationalRows discards Labs search volume, so paying double for clickstream would waste credits.
         client.labs.keywordOverview({
           keywords,
           locationCode: params.locationCode,
           languageCode: params.languageCode,
-          includeClickstreamData: params.includeClickstreamData ?? false,
+          includeClickstreamData: false,
           creditFeature: params.creditFeature,
         }),
       ]);

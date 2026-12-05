@@ -35,15 +35,18 @@ export function loadDataforseoSections(): Promise<DataforseoSections> {
 
 /**
  * Wraps a section fetcher with billing metering. Each entry on the client is
- * `meter(customer, (s) => s.fetchX, defaultFeature?)`, which returns a function
- * with the fetcher's own input type and resolves to its unwrapped `.data`. The
- * picker indirection (rather than the fetcher itself) keeps the section
- * modules behind loadDataforseoSections.
+ * `meter(customer, (s) => s.fetchX, defaultFeature, onBilling)`, which returns
+ * a function with the fetcher's own input type and resolves to its unwrapped
+ * `.data`. The picker indirection (rather than the fetcher itself) keeps the
+ * section modules behind loadDataforseoSections.
  *
  * `defaultFeature` is the fallback credit feature; a caller can override it per
  * call by passing `creditFeature` in the input (e.g. an MCP tool attributing
  * spend to its own feature). The extra field is ignored by the fetchers, which
  * read named fields rather than spreading the input.
+ *
+ * `onBilling` receives the exact DataForSEO cost of each call, including
+ * self-hosted mode where no credits are charged.
  */
 function meter<I, T>(
   customer: BillingCustomerContext,
@@ -51,102 +54,107 @@ function meter<I, T>(
     sections: DataforseoSections,
   ) => (input: I) => Promise<DataforseoApiResponse<T>>,
   defaultFeature?: CreditFeature,
+  onBilling?: (billing: DataforseoApiCallCost) => void,
 ): (input: I & { creditFeature?: CreditFeature }) => Promise<T> {
   return (input) =>
     meterDataforseoCall(
       customer,
       async () => pick(await loadDataforseoSections())(input),
       input.creditFeature ?? defaultFeature,
+      onBilling,
     );
 }
 
-export function createDataforseoClient(customer: BillingCustomerContext) {
+export function createDataforseoClient(
+  customer: BillingCustomerContext,
+  options?: { onBilling?: (billing: DataforseoApiCallCost) => void },
+) {
+  const onBilling = options?.onBilling;
+  const meterForCustomer = <I, T>(
+    pick: (
+      sections: DataforseoSections,
+    ) => (input: I) => Promise<DataforseoApiResponse<T>>,
+    defaultFeature?: CreditFeature,
+  ) => meter(customer, pick, defaultFeature, onBilling);
+
   return {
     business: {
-      businessListings: meter(
-        customer,
+      businessListings: meterForCustomer(
         (s) => s.fetchBusinessListingsSearch,
         "local_seo",
       ),
-      questionsAnswers: meter(
-        customer,
+      questionsAnswers: meterForCustomer(
         (s) => s.fetchQuestionsAnswers,
         "local_seo",
       ),
-      myBusinessInfo: meter(
-        customer,
+      myBusinessInfo: meterForCustomer(
         (s) => s.fetchMyBusinessInfo,
         "local_seo",
       ),
       // task_post is where DataForSEO charges; collection runs unmetered
       // through fetchBusinessDataTaskResult (see index.ts).
-      reviewsTaskPost: meter(
-        customer,
+      reviewsTaskPost: meterForCustomer(
         (s) => s.postGoogleReviewsTask,
         "local_seo",
       ),
-      updatesTaskPost: meter(
-        customer,
+      updatesTaskPost: meterForCustomer(
         (s) => s.postMyBusinessUpdatesTask,
         "local_seo",
       ),
     },
     backlinks: {
-      summary: meter(customer, (s) => s.fetchBacklinksSummary),
-      rows: meter(customer, (s) => s.fetchBacklinksRows),
-      referringDomains: meter(customer, (s) => s.fetchReferringDomains),
-      domainPages: meter(customer, (s) => s.fetchDomainPagesSummary),
-      history: meter(customer, (s) => s.fetchBacklinksHistory),
+      summary: meterForCustomer((s) => s.fetchBacklinksSummary),
+      rows: meterForCustomer((s) => s.fetchBacklinksRows),
+      referringDomains: meterForCustomer((s) => s.fetchReferringDomains),
+      domainPages: meterForCustomer((s) => s.fetchDomainPagesSummary),
+      history: meterForCustomer((s) => s.fetchBacklinksHistory),
     },
     keywords: {
-      related: meter(customer, (s) => s.fetchRelatedKeywords),
-      suggestions: meter(customer, (s) => s.fetchKeywordSuggestions),
-      ideas: meter(customer, (s) => s.fetchKeywordIdeas),
+      related: meterForCustomer((s) => s.fetchRelatedKeywords),
+      suggestions: meterForCustomer((s) => s.fetchKeywordSuggestions),
+      ideas: meterForCustomer((s) => s.fetchKeywordIdeas),
       // Google Ads endpoints for countries Labs doesn't support.
-      adsIdeas: meter(customer, (s) => s.fetchAdsKeywordIdeas),
-      adsSearchVolume: meter(customer, (s) => s.fetchAdsSearchVolume),
+      adsIdeas: meterForCustomer((s) => s.fetchAdsKeywordIdeas),
+      adsSearchVolume: meterForCustomer((s) => s.fetchAdsSearchVolume),
     },
     domain: {
-      rankOverview: meter(customer, (s) => s.fetchDomainRankOverview),
-      rankedKeywords: meter(customer, (s) => s.fetchRankedKeywords),
-      relevantPages: meter(customer, (s) => s.fetchRelevantPages),
+      rankOverview: meterForCustomer((s) => s.fetchDomainRankOverview),
+      rankedKeywords: meterForCustomer((s) => s.fetchRankedKeywords),
+      relevantPages: meterForCustomer((s) => s.fetchRelevantPages),
     },
     serp: {
-      live: meter(customer, (s) => s.fetchLiveSerp),
-      rankCheck: meter(customer, (s) => s.fetchRankCheckSerp, "rank_tracking"),
+      live: meterForCustomer((s) => s.fetchLiveSerp),
+      rankCheck: meterForCustomer((s) => s.fetchRankCheckSerp, "rank_tracking"),
       // Posts up to 100 queued rank check tasks; one metered charge covers the
       // whole batch (DataForSEO bills task_post at post time, collection is
       // free).
-      rankCheckTaskPost: meter(
-        customer,
+      rankCheckTaskPost: meterForCustomer(
         (s) => s.postRankCheckTasks,
         "rank_tracking",
       ),
-      local: meter(customer, (s) => s.fetchLocalSerp, "local_seo"),
+      local: meterForCustomer((s) => s.fetchLocalSerp, "local_seo"),
     },
     labs: {
       // Callers (e.g. the keyword-metrics MCP tool) can attribute the spend to
       // their own feature by passing `creditFeature` in the input; defaults to
       // rank_tracking when omitted.
-      keywordOverview: meter(
-        customer,
+      keywordOverview: meterForCustomer(
         (s) => s.fetchKeywordOverview,
         "rank_tracking",
       ),
-      serpCompetitors: meter(customer, (s) => s.fetchSerpCompetitors),
+      serpCompetitors: meterForCustomer((s) => s.fetchSerpCompetitors),
     },
     lighthouse: {
-      live: meter(customer, (s) => s.fetchLighthouseResult),
+      live: meterForCustomer((s) => s.fetchLighthouseResult),
     },
     aiSearch: {
-      mentionsSearch: meter(customer, (s) => s.fetchLlmMentionsSearch),
-      aggregatedMetrics: meter(customer, (s) => s.fetchLlmAggregatedMetrics),
-      topPages: meter(customer, (s) => s.fetchLlmTopPages),
-      crossAggregatedMetrics: meter(
-        customer,
+      mentionsSearch: meterForCustomer((s) => s.fetchLlmMentionsSearch),
+      aggregatedMetrics: meterForCustomer((s) => s.fetchLlmAggregatedMetrics),
+      topPages: meterForCustomer((s) => s.fetchLlmTopPages),
+      crossAggregatedMetrics: meterForCustomer(
         (s) => s.fetchLlmCrossAggregatedMetrics,
       ),
-      llmResponse: meter(customer, (s) => s.fetchLlmResponse),
+      llmResponse: meterForCustomer((s) => s.fetchLlmResponse),
     },
   } as const;
 }
@@ -155,12 +163,26 @@ async function meterDataforseoCall<T>(
   customer: BillingCustomerContext,
   execute: () => Promise<DataforseoApiResponse<T>>,
   creditFeature?: CreditFeature,
+  onBilling?: (billing: DataforseoApiCallCost) => void,
 ): Promise<T> {
   const isHostedMode = await isHostedServerAuthMode();
 
   if (!isHostedMode) {
-    const result = await execute();
-    return result.data;
+    try {
+      const result = await execute();
+      onBilling?.(result.billing);
+      return result.data;
+    } catch (error) {
+      // Match hosted mode: a billed failure still reports its cost before the
+      // error propagates. Unbilled failures (costUsd <= 0) stay silent.
+      if (
+        error instanceof DataforseoChargedTaskError &&
+        error.billing.costUsd > 0
+      ) {
+        onBilling?.(error.billing);
+      }
+      throw error;
+    }
   }
 
   const billingCustomer = await getOrCreateOrganizationCustomer(customer);
@@ -189,6 +211,9 @@ async function meterDataforseoCall<T>(
         monthlyRemaining,
         creditFeature,
       });
+      if (error.billing.costUsd > 0) {
+        onBilling?.(error.billing);
+      }
     }
     throw error;
   }
@@ -201,6 +226,7 @@ async function meterDataforseoCall<T>(
     creditFeature,
   });
 
+  onBilling?.(result.billing);
   return result.data;
 }
 

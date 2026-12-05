@@ -7,12 +7,32 @@ vi.mock("@/server/lib/runtime-env", () => ({
 import {
   aiOptimizationApi,
   businessDataApi,
+  keywordsDataApi,
   onPageApi,
   serpApi,
 } from "@/server/lib/dataforseo/core";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("DataForSEO Google Ads transport", () => {
+  it("does not retry a Google Ads search volume live HTTP 500", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response("upstream failure", { status: 500 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      keywordsDataApi().googleAdsSearchVolumeLive([]),
+    ).rejects.toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      "https://api.dataforseo.com/v3/keywords_data/google_ads/search_volume/live",
+    );
+  });
 });
 
 describe("DataForSEO OnPage transport", () => {

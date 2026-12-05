@@ -189,4 +189,97 @@ describe("fetchKeywordMetricsForList", () => {
       intent: "transactional",
     });
   });
+
+  it("forces Labs clickstream off when locationName is set", async () => {
+    const adsSearchVolume = vi.fn().mockResolvedValue([
+      {
+        keyword: "plumber near me",
+        search_volume: 260,
+        cpc: 7.54,
+        competition: "MEDIUM",
+        competition_index: 55,
+        monthly_searches: [],
+      },
+    ]);
+    const keywordOverview = vi.fn().mockResolvedValue([
+      {
+        keyword: "plumber near me",
+        keyword_properties: { keyword_difficulty: 76 },
+        search_intent_info: { main_intent: "transactional" },
+      },
+    ]);
+    const client = fakeClient({ adsSearchVolume, keywordOverview });
+
+    await fetchKeywordMetricsForList(client, {
+      keywords: ["plumber near me"],
+      locationCode: 2840,
+      languageCode: "en",
+      locationName: "Springfield,Illinois,United States",
+      includeClickstreamData: true,
+      creditFeature: "rank_tracking",
+    });
+
+    expect(keywordOverview).toHaveBeenCalledWith({
+      keywords: ["plumber near me"],
+      locationCode: 2840,
+      languageCode: "en",
+      includeClickstreamData: false,
+      creditFeature: "rank_tracking",
+    });
+  });
+
+  it("googleAdsOnly uses one Ads call and nulls keywords Ads collapsed away", async () => {
+    const adsSearchVolume = vi.fn().mockResolvedValue([
+      {
+        keyword: "plumber vernon",
+        search_volume: 90,
+        cpc: 8.1,
+        competition: "LOW",
+        competition_index: 20,
+        monthly_searches: [],
+      },
+    ]);
+    const keywordOverview = vi.fn();
+    const client = fakeClient({ adsSearchVolume, keywordOverview });
+
+    const rows = await fetchKeywordMetricsForList(client, {
+      keywords: ["plumber vernon", "emergency plumber vernon"],
+      locationCode: 2124,
+      languageCode: "en",
+      locationName: "Vernon,British Columbia,Canada",
+      googleAdsOnly: true,
+      creditFeature: "keyword_research",
+    });
+
+    expect(adsSearchVolume).toHaveBeenCalledTimes(1);
+    expect(adsSearchVolume).toHaveBeenCalledWith(
+      expect.objectContaining({
+        locationName: "Vernon,British Columbia,Canada",
+        locationCode: 2124,
+      }),
+    );
+    expect(keywordOverview).not.toHaveBeenCalled();
+    expect(rows).toEqual([
+      {
+        keyword: "plumber vernon",
+        searchVolume: 90,
+        cpc: 8.1,
+        competition: 0.2,
+        competitionLevel: "LOW",
+        keywordDifficulty: null,
+        intent: null,
+        monthlySearches: [],
+      },
+      {
+        keyword: "emergency plumber vernon",
+        searchVolume: null,
+        cpc: null,
+        competition: null,
+        competitionLevel: null,
+        keywordDifficulty: null,
+        intent: null,
+        monthlySearches: [],
+      },
+    ]);
+  });
 });

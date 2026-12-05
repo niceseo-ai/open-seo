@@ -5,6 +5,7 @@ import {
   fetchKeywordMetricsForList,
   type KeywordMetricRow,
 } from "@/server/lib/dataforseo";
+import type { DataforseoApiCallCost } from "@/server/lib/dataforseo/envelope";
 import { buildProjectMeta } from "@/server/mcp/context";
 import { mcpResponse } from "@/server/mcp/formatters";
 import {
@@ -395,6 +396,21 @@ const getKeywordMetricsInputSchema = {
   sortBy: keywordMetricsSortSchema
     .optional()
     .describe("Sort order for returned rows. Defaults to search_volume."),
+  locationName: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe(
+      "Optional canonical DataForSEO geotarget string (e.g. 'Vernon,British Columbia,Canada') to scope search volume, CPC, and competition to a city or region via Google Ads.",
+    ),
+  googleAdsOnly: z
+    .boolean()
+    .optional()
+    .describe(
+      "When true, fetch volume/CPC/competition strictly from Google Ads Search Volume (1 call, KD/intent null) instead of adding a Labs call. Useful with city-level locationName.",
+    ),
 } as const;
 
 type Market = z.infer<typeof marketSchema>;
@@ -1081,6 +1097,16 @@ export const getKeywordMetricsTool = {
     inputSchema: getKeywordMetricsInputSchema,
     outputSchema: {
       keywords: z.array(looseObjectOutputSchema),
+      locationName: z.string().nullable().optional(),
+      costUsd: z.number().optional(),
+      billingCalls: z
+        .array(
+          z.object({
+            path: z.array(z.string()),
+            costUsd: z.number(),
+          }),
+        )
+        .optional(),
       ...optionalMetaOutputSchema,
     },
     annotations: {
@@ -1094,14 +1120,24 @@ export const getKeywordMetricsTool = {
     // Assert against the RESOLVED pair: an explicit language with an omitted
     // location must validate against the project's default location.
     assertLanguageForLocation(locationCode, languageCode);
-    const client = createDataforseoClient(context.billing);
+    const billingCalls: DataforseoApiCallCost[] = [];
+    const client = createDataforseoClient(context.billing, {
+      onBilling: (billing) => billingCalls.push(billing),
+    });
     const metrics = await fetchKeywordMetricsForList(client, {
       keywords: args.keywords,
       locationCode,
       languageCode,
       includeClickstreamData: args.includeClickstreamData ?? false,
       creditFeature: "keyword_research",
+      locationName: args.locationName,
+      googleAdsOnly: args.googleAdsOnly,
     });
+    const costUsd = Number(
+      billingCalls
+        .reduce((sum, billing) => sum + billing.costUsd, 0)
+        .toFixed(6),
+    );
     const rows = sortKeywordMetricRows(
       metrics.map(toMcpKeywordMetricRow),
       args.sortBy ?? "search_volume",
@@ -1113,7 +1149,7 @@ export const getKeywordMetricsTool = {
         : row,
     );
 
-    const header = `Fetched metrics for ${rows.length} keywords. Columns: volume = monthly searches, KD = keyword difficulty (0-100), CPC in USD, competition = paid competition (0-1); "—" = unavailable.`;
+    const header = `Fetched metrics for ${rows.length} keywords. Columns: volume = monthly searches, KD = keyword difficulty (0-100), CPC in USD, competition = paid competition (0-1); "—" = unavailable. Actual DataForSEO cost: $${costUsd.toFixed(4)} USD.`;
     return mcpResponse({
       text:
         rows.length === 0
@@ -1124,7 +1160,12 @@ export const getKeywordMetricsTool = {
         args.projectId,
         `/p/${args.projectId}/keywords`,
       ),
-      structuredContent: { keywords: rows },
+      structuredContent: {
+        keywords: rows,
+        locationName: args.locationName ?? null,
+        costUsd,
+        billingCalls,
+      },
     });
   }),
 };

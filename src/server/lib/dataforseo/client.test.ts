@@ -151,6 +151,41 @@ describe("meterDataforseoCall with split balances", () => {
     expect(trackMock).not.toHaveBeenCalled();
   });
 
+  it("reports the exact call cost in non-hosted mode without charging credits", async () => {
+    isHostedServerAuthModeMock.mockResolvedValue(false);
+    mockDataforseoResult(0.05);
+    const billingCalls: Array<{ costUsd: number; path: string[] }> = [];
+
+    const client = createDataforseoClient(billingCustomer, {
+      onBilling: (billing) => billingCalls.push(billing),
+    });
+    const result = await client.backlinks.summary(backlinksInput);
+
+    expect(result).toEqual({ rank: 42 });
+    expect(billingCalls).toEqual([
+      { costUsd: 0.05, path: ["backlinks", "summary"] },
+    ]);
+    expect(checkMock).not.toHaveBeenCalled();
+    expect(trackMock).not.toHaveBeenCalled();
+  });
+
+  it("reports the exact call cost after a hosted charge", async () => {
+    setupHostedMode();
+    mockBalances(5000, 3000);
+    mockDataforseoResult(0.05);
+    const billingCalls: Array<{ costUsd: number; path: string[] }> = [];
+
+    const client = createDataforseoClient(billingCustomer, {
+      onBilling: (billing) => billingCalls.push(billing),
+    });
+    await client.backlinks.summary(backlinksInput);
+
+    expect(billingCalls).toEqual([
+      { costUsd: 0.05, path: ["backlinks", "summary"] },
+    ]);
+    expect(trackMock).toHaveBeenCalledTimes(1);
+  });
+
   it("checks both monthly and topup balances in parallel", async () => {
     setupHostedMode();
     mockBalances(5000, 3000);
@@ -280,6 +315,52 @@ describe("meterDataforseoCall with split balances", () => {
     );
   });
 
+  it("reports billing for a charged task error before rethrowing", async () => {
+    setupHostedMode();
+    mockBalances(5000, 3000);
+    vi.mocked(fetchBacklinksSummary).mockRejectedValue(
+      new DataforseoChargedTaskError("DataForSEO task failed", {
+        costUsd: RAW_COST,
+        path: ["v3", "backlinks", "summary", "live"],
+      }),
+    );
+    const billingCalls: Array<{ costUsd: number; path: string[] }> = [];
+
+    const client = createDataforseoClient(billingCustomer, {
+      onBilling: (billing) => billingCalls.push(billing),
+    });
+    await expect(client.backlinks.summary(backlinksInput)).rejects.toThrow(
+      "DataForSEO task failed",
+    );
+
+    expect(billingCalls).toEqual([
+      { costUsd: RAW_COST, path: ["v3", "backlinks", "summary", "live"] },
+    ]);
+  });
+
+  it("does not report billing for an unbilled invalid-field failure", async () => {
+    setupHostedMode();
+    mockBalances(5000, 3000);
+    vi.mocked(fetchBacklinksSummary).mockRejectedValue(
+      new DataforseoChargedTaskError(
+        "Invalid Field: 'target'.",
+        { costUsd: 0, path: ["v3", "backlinks", "summary", "live"] },
+        true,
+      ),
+    );
+    const billingCalls: Array<{ costUsd: number; path: string[] }> = [];
+
+    const client = createDataforseoClient(billingCustomer, {
+      onBilling: (billing) => billingCalls.push(billing),
+    });
+    await expect(
+      client.backlinks.summary(backlinksInput),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
+    expect(billingCalls).toEqual([]);
+    expect(trackMock).not.toHaveBeenCalled();
+  });
+
   it("skips the charge for an unbilled invalid-field failure and rethrows VALIDATION_ERROR", async () => {
     setupHostedMode();
     mockBalances(5000, 3000);
@@ -326,6 +407,30 @@ describe("meterDataforseoCall with split balances", () => {
     );
   });
 
+  it("reports billing for an invalid-field failure that DataForSEO billed", async () => {
+    setupHostedMode();
+    mockBalances(5000, 3000);
+    vi.mocked(fetchBacklinksSummary).mockRejectedValue(
+      new DataforseoChargedTaskError(
+        "Invalid Field: 'target'.",
+        { costUsd: RAW_COST, path: ["v3", "backlinks", "summary", "live"] },
+        true,
+      ),
+    );
+    const billingCalls: Array<{ costUsd: number; path: string[] }> = [];
+
+    const client = createDataforseoClient(billingCustomer, {
+      onBilling: (billing) => billingCalls.push(billing),
+    });
+    await expect(client.backlinks.summary(backlinksInput)).rejects.toThrow(
+      "Invalid Field: 'target'.",
+    );
+
+    expect(billingCalls).toEqual([
+      { costUsd: RAW_COST, path: ["v3", "backlinks", "summary", "live"] },
+    ]);
+  });
+
   it("includes balanceFeatureId in track properties", async () => {
     setupHostedMode();
     mockBalances(30, 5000);
@@ -347,6 +452,68 @@ describe("meterDataforseoCall with split balances", () => {
     expect(topupCall![0].properties?.balanceFeatureId).toBe(
       AUTUMN_SEO_DATA_TOPUP_BALANCE_FEATURE_ID,
     );
+  });
+});
+
+describe("meterDataforseoCall self-hosted charged errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const chargedPath = ["v3", "backlinks", "summary", "live"] as const;
+
+  function rejectCharged(costUsd: number) {
+    vi.mocked(fetchBacklinksSummary).mockRejectedValue(
+      new DataforseoChargedTaskError("DataForSEO task failed", {
+        costUsd,
+        path: [...chargedPath],
+      }),
+    );
+  }
+
+  it("calls onBilling before rethrowing when costUsd is positive", async () => {
+    isHostedServerAuthModeMock.mockResolvedValue(false);
+    rejectCharged(0.05);
+    const order: string[] = [];
+    const client = createDataforseoClient(billingCustomer, {
+      onBilling: (billing) => {
+        order.push(`billing:${billing.costUsd}`);
+      },
+    });
+
+    await expect(
+      client.backlinks.summary(backlinksInput).then(
+        () => {
+          order.push("resolved");
+        },
+        (error: unknown) => {
+          order.push("rejected");
+          throw error;
+        },
+      ),
+    ).rejects.toBeInstanceOf(DataforseoChargedTaskError);
+
+    expect(order).toEqual(["billing:0.05", "rejected"]);
+    expect(checkMock).not.toHaveBeenCalled();
+    expect(trackMock).not.toHaveBeenCalled();
+  });
+
+  it("does not call onBilling when costUsd is not positive", async () => {
+    isHostedServerAuthModeMock.mockResolvedValue(false);
+    const billingCalls: Array<{ costUsd: number }> = [];
+
+    for (const costUsd of [0, -0.01]) {
+      rejectCharged(costUsd);
+      const client = createDataforseoClient(billingCustomer, {
+        onBilling: (billing) => billingCalls.push(billing),
+      });
+      await expect(client.backlinks.summary(backlinksInput)).rejects.toThrow(
+        "DataForSEO task failed",
+      );
+    }
+
+    expect(billingCalls).toEqual([]);
+    expect(trackMock).not.toHaveBeenCalled();
   });
 });
 
