@@ -132,7 +132,10 @@ function http(
 // Per-section API factories. Each is created per-request so the auth secret is
 // read lazily (it lives in the Worker env, not in module scope).
 export const labsApi = () => new DataforseoLabsApi(API_BASE, http());
-export const keywordsDataApi = () => new KeywordsDataApi(API_BASE, http());
+// Google Ads live POST endpoints are billed per request. A 5xx does not prove
+// the provider skipped the charge, so this client must not replay them.
+export const keywordsDataApi = () =>
+  new KeywordsDataApi(API_BASE, http(undefined, 0));
 export const serpApi = () => new SerpApi(API_BASE, http());
 export const businessDataApi = () => new BusinessDataApi(API_BASE, http());
 // task_post creates a billed task. A 5xx does not prove the provider skipped
