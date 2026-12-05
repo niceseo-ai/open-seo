@@ -189,4 +189,59 @@ describe("fetchKeywordMetricsForList", () => {
       intent: "transactional",
     });
   });
+
+  it("googleAdsOnly uses one Ads call and nulls keywords Ads collapsed away", async () => {
+    const adsSearchVolume = vi.fn().mockResolvedValue([
+      {
+        keyword: "plumber vernon",
+        search_volume: 90,
+        cpc: 8.1,
+        competition: "LOW",
+        competition_index: 20,
+        monthly_searches: [],
+      },
+    ]);
+    const keywordOverview = vi.fn();
+    const client = fakeClient({ adsSearchVolume, keywordOverview });
+
+    const rows = await fetchKeywordMetricsForList(client, {
+      keywords: ["plumber vernon", "emergency plumber vernon"],
+      locationCode: 2124,
+      languageCode: "en",
+      locationName: "Vernon,British Columbia,Canada",
+      googleAdsOnly: true,
+      creditFeature: "keyword_research",
+    });
+
+    expect(adsSearchVolume).toHaveBeenCalledTimes(1);
+    expect(adsSearchVolume).toHaveBeenCalledWith(
+      expect.objectContaining({
+        locationName: "Vernon,British Columbia,Canada",
+        locationCode: 2124,
+      }),
+    );
+    expect(keywordOverview).not.toHaveBeenCalled();
+    expect(rows).toEqual([
+      {
+        keyword: "plumber vernon",
+        searchVolume: 90,
+        cpc: 8.1,
+        competition: 0.2,
+        competitionLevel: "LOW",
+        keywordDifficulty: null,
+        intent: null,
+        monthlySearches: [],
+      },
+      {
+        keyword: "emergency plumber vernon",
+        searchVolume: null,
+        cpc: null,
+        competition: null,
+        competitionLevel: null,
+        keywordDifficulty: null,
+        intent: null,
+        monthlySearches: [],
+      },
+    ]);
+  });
 });
