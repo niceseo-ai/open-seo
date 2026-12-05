@@ -147,6 +147,13 @@ export function createDataforseoClient(
     lighthouse: {
       live: meterForCustomer((s) => s.fetchLighthouseResult),
     },
+    measurement: {
+      taskPost: meter(
+        customer,
+        (s) => s.postMeasurementTasks,
+        "ai_prompt_responses",
+      ),
+    },
     aiSearch: {
       mentionsSearch: meterForCustomer((s) => s.fetchLlmMentionsSearch),
       aggregatedMetrics: meterForCustomer((s) => s.fetchLlmAggregatedMetrics),
