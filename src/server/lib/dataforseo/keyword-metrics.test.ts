@@ -190,6 +190,44 @@ describe("fetchKeywordMetricsForList", () => {
     });
   });
 
+  it("forces Labs clickstream off when locationName is set", async () => {
+    const adsSearchVolume = vi.fn().mockResolvedValue([
+      {
+        keyword: "plumber near me",
+        search_volume: 260,
+        cpc: 7.54,
+        competition: "MEDIUM",
+        competition_index: 55,
+        monthly_searches: [],
+      },
+    ]);
+    const keywordOverview = vi.fn().mockResolvedValue([
+      {
+        keyword: "plumber near me",
+        keyword_properties: { keyword_difficulty: 76 },
+        search_intent_info: { main_intent: "transactional" },
+      },
+    ]);
+    const client = fakeClient({ adsSearchVolume, keywordOverview });
+
+    await fetchKeywordMetricsForList(client, {
+      keywords: ["plumber near me"],
+      locationCode: 2840,
+      languageCode: "en",
+      locationName: "Springfield,Illinois,United States",
+      includeClickstreamData: true,
+      creditFeature: "rank_tracking",
+    });
+
+    expect(keywordOverview).toHaveBeenCalledWith({
+      keywords: ["plumber near me"],
+      locationCode: 2840,
+      languageCode: "en",
+      includeClickstreamData: false,
+      creditFeature: "rank_tracking",
+    });
+  });
+
   it("googleAdsOnly uses one Ads call and nulls keywords Ads collapsed away", async () => {
     const adsSearchVolume = vi.fn().mockResolvedValue([
       {

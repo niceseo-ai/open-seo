@@ -168,9 +168,21 @@ async function meterDataforseoCall<T>(
   const isHostedMode = await isHostedServerAuthMode();
 
   if (!isHostedMode) {
-    const result = await execute();
-    onBilling?.(result.billing);
-    return result.data;
+    try {
+      const result = await execute();
+      onBilling?.(result.billing);
+      return result.data;
+    } catch (error) {
+      // Match hosted mode: a billed failure still reports its cost before the
+      // error propagates. Unbilled failures (costUsd <= 0) stay silent.
+      if (
+        error instanceof DataforseoChargedTaskError &&
+        error.billing.costUsd > 0
+      ) {
+        onBilling?.(error.billing);
+      }
+      throw error;
+    }
   }
 
   const billingCustomer = await getOrCreateOrganizationCustomer(customer);

@@ -455,6 +455,68 @@ describe("meterDataforseoCall with split balances", () => {
   });
 });
 
+describe("meterDataforseoCall self-hosted charged errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const chargedPath = ["v3", "backlinks", "summary", "live"] as const;
+
+  function rejectCharged(costUsd: number) {
+    vi.mocked(fetchBacklinksSummary).mockRejectedValue(
+      new DataforseoChargedTaskError("DataForSEO task failed", {
+        costUsd,
+        path: [...chargedPath],
+      }),
+    );
+  }
+
+  it("calls onBilling before rethrowing when costUsd is positive", async () => {
+    isHostedServerAuthModeMock.mockResolvedValue(false);
+    rejectCharged(0.05);
+    const order: string[] = [];
+    const client = createDataforseoClient(billingCustomer, {
+      onBilling: (billing) => {
+        order.push(`billing:${billing.costUsd}`);
+      },
+    });
+
+    await expect(
+      client.backlinks.summary(backlinksInput).then(
+        () => {
+          order.push("resolved");
+        },
+        (error: unknown) => {
+          order.push("rejected");
+          throw error;
+        },
+      ),
+    ).rejects.toBeInstanceOf(DataforseoChargedTaskError);
+
+    expect(order).toEqual(["billing:0.05", "rejected"]);
+    expect(checkMock).not.toHaveBeenCalled();
+    expect(trackMock).not.toHaveBeenCalled();
+  });
+
+  it("does not call onBilling when costUsd is not positive", async () => {
+    isHostedServerAuthModeMock.mockResolvedValue(false);
+    const billingCalls: Array<{ costUsd: number }> = [];
+
+    for (const costUsd of [0, -0.01]) {
+      rejectCharged(costUsd);
+      const client = createDataforseoClient(billingCustomer, {
+        onBilling: (billing) => billingCalls.push(billing),
+      });
+      await expect(client.backlinks.summary(backlinksInput)).rejects.toThrow(
+        "DataForSEO task failed",
+      );
+    }
+
+    expect(billingCalls).toEqual([]);
+    expect(trackMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("mapDataforseoPathToCreditFeature", () => {
   it("maps real keyword research paths", () => {
     expect(

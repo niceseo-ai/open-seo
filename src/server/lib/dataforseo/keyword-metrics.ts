@@ -157,11 +157,12 @@ export async function fetchKeywordMetricsForList(
           languageCode: params.languageCode,
           creditFeature: params.creditFeature,
         }),
+        // mergeLocalAndNationalRows discards Labs search volume, so paying double for clickstream would waste credits.
         client.labs.keywordOverview({
           keywords,
           locationCode: params.locationCode,
           languageCode: params.languageCode,
-          includeClickstreamData: params.includeClickstreamData ?? false,
+          includeClickstreamData: false,
           creditFeature: params.creditFeature,
         }),
       ]);
