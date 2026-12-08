@@ -37,6 +37,19 @@ function isDeterministicValidationError(error: unknown): boolean {
   return /Invalid Field|VALIDATION_ERROR|validation rejection/i.test(message);
 }
 
+type LiveBatchOutcome = { written: number; firstError: string | null };
+
+/**
+ * live-batch-* / fallback-batch-* steps completed before this shape existed
+ * persisted a bare snapshot count; a workflow in flight across the deploy
+ * replays that number, so read it as "N written, no error".
+ */
+export function normalizeLiveBatchOutcome(
+  raw: LiveBatchOutcome | number,
+): LiveBatchOutcome {
+  return typeof raw === "number" ? { written: raw, firstError: null } : raw;
+}
+
 type RankCheckResultWithDevice = RankCheckResult & {
   device: "desktop" | "mobile";
 };
@@ -100,7 +113,7 @@ function expandToTaskInputs(
 async function checkBatchLive(
   ctx: CheckContext,
   tasks: RankCheckTaskInput[],
-): Promise<{ written: number; firstError: string | null }> {
+): Promise<LiveBatchOutcome> {
   const settled = await Promise.allSettled(
     tasks.map((task) =>
       ctx.client.serp
@@ -156,7 +169,7 @@ export async function runLiveCheck(
     const batchIndex = Math.floor(i / KEYWORDS_PER_BATCH);
     const keywordsChecked = i + keywordBatch.length;
 
-    const batch = await pgStep(
+    const batch = await pgStep<LiveBatchOutcome | number>(
       step,
       `live-batch-${batchIndex}`,
       SINGLE_ATTEMPT_STEP_CONFIG,
@@ -169,7 +182,7 @@ export async function runLiveCheck(
         return outcome;
       },
     );
-    firstError ??= batch.firstError;
+    firstError ??= normalizeLiveBatchOutcome(batch).firstError;
   }
   return firstError;
 }
@@ -412,11 +425,13 @@ export async function runQueuedCheck(
     const batch = stragglers.slice(i, i + KEYWORDS_PER_BATCH);
     const batchIndex = Math.floor(i / KEYWORDS_PER_BATCH);
 
-    const outcome = await pgStep(
-      step,
-      `fallback-batch-${batchIndex}`,
-      SINGLE_ATTEMPT_STEP_CONFIG,
-      () => checkBatchLive(ctx, batch),
+    const outcome = normalizeLiveBatchOutcome(
+      await pgStep<LiveBatchOutcome | number>(
+        step,
+        `fallback-batch-${batchIndex}`,
+        SINGLE_ATTEMPT_STEP_CONFIG,
+        () => checkBatchLive(ctx, batch),
+      ),
     );
     stats.fallbackChecked += outcome.written;
     stats.firstError ??= outcome.firstError;

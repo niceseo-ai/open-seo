@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkflowStep } from "cloudflare:workers";
-import { runLiveCheck, runQueuedCheck } from "./rankCheckPaths";
+import {
+  normalizeLiveBatchOutcome,
+  runLiveCheck,
+  runQueuedCheck,
+} from "./rankCheckPaths";
 
 const mocks = vi.hoisted(() => ({
   insertSnapshots: vi.fn(),
@@ -9,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   fetchRankCheckTaskResult: vi.fn(),
   rankCheck: vi.fn(),
   rankCheckTaskPost: vi.fn(),
+  /** Step name -> persisted result handed back instead of running the body. */
+  replayed: new Map<string, unknown>(),
 }));
 
 vi.mock(
@@ -22,10 +28,11 @@ vi.mock("@/server/lib/dataforseo", () => ({
 vi.mock("@/server/workflows/pgStep", () => ({
   pgStep: (
     _step: unknown,
-    _name: string,
+    name: string,
     _config: unknown,
     fn: () => unknown,
-  ) => fn(),
+  ) =>
+    mocks.replayed.has(name) ? Promise.resolve(mocks.replayed.get(name)) : fn(),
 }));
 
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only sleep is used; step bodies run through the pgStep mock
@@ -175,5 +182,53 @@ describe("runLiveCheck", () => {
     });
 
     await expect(runLiveCheck(step, makeContext(1))).resolves.toBeNull();
+  });
+});
+
+// A workflow in flight across the deploy replays live-batch-* / fallback-batch-*
+// results persisted by the old code: a bare snapshot count, not an object.
+describe("legacy numeric batch step replay", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.replayed.clear();
+    mocks.insertSnapshots.mockResolvedValue(undefined);
+    mocks.updateRun.mockResolvedValue(undefined);
+    mocks.getSnapshotsForRun.mockResolvedValue([]);
+  });
+
+  it("normalizes a bare count and passes the new shape through", () => {
+    expect(normalizeLiveBatchOutcome(7)).toEqual({
+      written: 7,
+      firstError: null,
+    });
+    expect(normalizeLiveBatchOutcome(0)).toEqual({
+      written: 0,
+      firstError: null,
+    });
+    const current = { written: 2, firstError: "boom" };
+    expect(normalizeLiveBatchOutcome(current)).toBe(current);
+  });
+
+  it("reads a replayed numeric live-batch step as no error", async () => {
+    mocks.replayed.set("live-batch-0", 1);
+
+    await expect(runLiveCheck(step, makeContext(1))).resolves.toBeNull();
+    expect(mocks.rankCheck).not.toHaveBeenCalled();
+  });
+
+  it("keeps the exact count from a replayed numeric fallback-batch step", async () => {
+    mocks.rankCheckTaskPost.mockRejectedValue(new Error("socket hang up"));
+    mocks.replayed.set("fallback-batch-0", 1);
+
+    const stats = await runQueuedCheck(step, makeContext(1));
+
+    expect(mocks.rankCheck).not.toHaveBeenCalled();
+    expect(stats).toEqual({
+      queueTasks: 0,
+      queueCollected: 0,
+      fallbackTasks: 1,
+      fallbackChecked: 1,
+      firstError: null,
+    });
   });
 });

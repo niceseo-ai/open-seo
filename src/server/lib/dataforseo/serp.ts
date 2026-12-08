@@ -29,6 +29,26 @@ function clampSerpDepth(depth: number): number {
 // crawl costs a little more for page-1 rankings but is correct:
 // buildRankCheckResult still matches strictly on item.type === "organic", so a
 // sitelink or PAA mention can never be recorded as the ranking.
+//
+// Leaving the fields unset is not enough: dataforseo-client@2.0.19's toJSON()
+// always writes "stop_crawl_on_match": null. This strips both keys from the
+// wire body of every Google organic request.
+function omitUnsupportedGoogleSerpFields<
+  T extends
+    | SerpGoogleOrganicLiveAdvancedRequestInfo
+    | SerpGoogleOrganicTaskPostRequestInfo,
+>(req: T): T {
+  const toJSON = req.toJSON.bind(req);
+  req.toJSON = () => {
+    // toJSON(data) fills the object it is given; its own return is untyped.
+    const out: Record<string, unknown> = {};
+    toJSON(out);
+    delete out.stop_crawl_on_match;
+    delete out.find_targets_in;
+    return out;
+  };
+  return req;
+}
 
 // Kept as a hand-written schema: the SDK's BaseSerpApiElementItem type omits
 // etv / estimated_paid_traffic_cost / backlinks_info / rank_changes, which we
@@ -75,14 +95,16 @@ export async function fetchLiveSerp(input: {
   languageCode: string;
 }): Promise<DataforseoApiResponse<SerpLiveItem[]>> {
   const response = await serpApi().googleOrganicLiveAdvanced([
-    new SerpGoogleOrganicLiveAdvancedRequestInfo({
-      keyword: input.keyword,
-      location_code: input.locationCode,
-      language_code: input.languageCode,
-      device: "desktop",
-      os: "windows",
-      depth: 100,
-    }),
+    omitUnsupportedGoogleSerpFields(
+      new SerpGoogleOrganicLiveAdvancedRequestInfo({
+        keyword: input.keyword,
+        location_code: input.locationCode,
+        language_code: input.languageCode,
+        device: "desktop",
+        os: "windows",
+        depth: 100,
+      }),
+    ),
   ]);
   const task = assertOk(response);
   return {
@@ -201,17 +223,19 @@ export async function fetchRankCheckSerp(input: {
     ? { location_name: input.locationName }
     : { location_code: input.locationCode };
   const response = await serpApi().googleOrganicLiveAdvanced([
-    new SerpGoogleOrganicLiveAdvancedRequestInfo({
-      keyword: input.keyword,
-      ...locationParams,
-      language_code: input.languageCode,
-      device: input.device,
-      os: input.device === "desktop" ? "windows" : "android",
-      depth,
-      // Desktop only (+$0.002 a check): without it the AI Overview arrives
-      // without references, so ai_overview_cited could never be set.
-      load_async_ai_overview: input.device === "desktop",
-    }),
+    omitUnsupportedGoogleSerpFields(
+      new SerpGoogleOrganicLiveAdvancedRequestInfo({
+        keyword: input.keyword,
+        ...locationParams,
+        language_code: input.languageCode,
+        device: input.device,
+        os: input.device === "desktop" ? "windows" : "android",
+        depth,
+        // Desktop only (+$0.002 a check): without it the AI Overview arrives
+        // without references, so ai_overview_cited could never be set.
+        load_async_ai_overview: input.device === "desktop",
+      }),
+    ),
   ]);
 
   // A "no search results" status (matched on message text by isNoResultsTask;
@@ -268,8 +292,8 @@ export async function postRankCheckTasks(input: {
     ? { location_name: input.locationName }
     : { location_code: input.locationCode };
   const response = await serpApi().googleOrganicTaskPost(
-    input.tasks.map(
-      (task) =>
+    input.tasks.map((task) =>
+      omitUnsupportedGoogleSerpFields(
         new SerpGoogleOrganicTaskPostRequestInfo({
           keyword: task.keyword,
           ...locationParams,
@@ -285,6 +309,7 @@ export async function postRankCheckTasks(input: {
           // DataForSEO task id back to our keyword without relying on order.
           tag: `${task.keywordId}:${task.device}`,
         }),
+      ),
     ),
   );
 

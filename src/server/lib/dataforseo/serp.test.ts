@@ -7,6 +7,7 @@ vi.mock("@/server/lib/runtime-env", () => ({
 import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import {
   buildRankCheckResult,
+  fetchLiveSerp,
   fetchRankCheckSerp,
   fetchRankCheckTaskResult,
   postRankCheckTasks,
@@ -392,12 +393,43 @@ describe("live rank check AI Overview fee", () => {
   });
 });
 
-// The SDK serializes unset fields as null, like every other SERP request.
+describe("live SERP snapshot request", () => {
+  it("omits stop_crawl_on_match and find_targets_in from the wire body", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        status_code: 20000,
+        tasks: [
+          {
+            id: "live-1",
+            status_code: 20000,
+            cost: 0.002,
+            path: ["v3", "serp", "google", "organic", "live", "advanced"],
+            result: [{ items: [] }],
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchLiveSerp({
+      keyword: "alpha",
+      locationCode: 2840,
+      languageCode: "en",
+    });
+
+    expectNoStopCrawl(parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]));
+  });
+});
+
+// dataforseo-client's toJSON() writes "stop_crawl_on_match": null even when the
+// field is unset, and DataForSEO rejects the key itself. The key must be absent.
 function expectNoStopCrawl(body: unknown) {
   expect(Array.isArray(body)).toBe(true);
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- request body is parsed JSON
-  for (const task of body as Record<string, unknown>[]) {
-    expect(task.stop_crawl_on_match ?? null).toBeNull();
-    expect(task.find_targets_in ?? null).toBeNull();
+  const entries = body as Record<string, unknown>[];
+  expect(entries.length).toBeGreaterThan(0);
+  for (const entry of entries) {
+    expect(Object.hasOwn(entry, "stop_crawl_on_match")).toBe(false);
+    expect(Object.hasOwn(entry, "find_targets_in")).toBe(false);
   }
 }
