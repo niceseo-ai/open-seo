@@ -20,6 +20,23 @@ const SINGLE_ATTEMPT_STEP_CONFIG = {
 };
 
 type KeywordEntry = { id: string; keyword: string };
+
+/** One-line, bounded error text for run rows and logs (can echo vendor text). */
+export function summarizeRankCheckError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+/**
+ * A request DataForSEO rejected as malformed — retrying or re-posting the same
+ * request fails the same way. Matched on message text: step.do serializes the
+ * error, so `instanceof AppError` / `.code` don't survive a replay.
+ */
+function isDeterministicValidationError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Invalid Field|VALIDATION_ERROR|validation rejection/i.test(message);
+}
+
 type RankCheckResultWithDevice = RankCheckResult & {
   device: "desktop" | "mobile";
 };
@@ -77,12 +94,13 @@ function expandToTaskInputs(
 /**
  * Check keyword/device pairs against the live endpoint and persist snapshots.
  * Per-call failures are logged and skipped (the metered client already charged
- * or refused each call individually). Returns the snapshot count written.
+ * or refused each call individually). Returns the snapshot count written and
+ * the first failure's summary, so finalize can report why keywords are missing.
  */
 async function checkBatchLive(
   ctx: CheckContext,
   tasks: RankCheckTaskInput[],
-): Promise<number> {
+): Promise<{ written: number; firstError: string | null }> {
   const settled = await Promise.allSettled(
     tasks.map((task) =>
       ctx.client.serp
@@ -100,6 +118,7 @@ async function checkBatchLive(
     ),
   );
   const results: RankCheckResultWithDevice[] = [];
+  let firstError: string | null = null;
   for (const outcome of settled) {
     if (outcome.status === "fulfilled") {
       results.push(outcome.value);
@@ -108,6 +127,7 @@ async function checkBatchLive(
         `[rank-check] ${ctx.runId} live call failed:`,
         outcome.reason,
       );
+      firstError ??= summarizeRankCheckError(outcome.reason);
     }
   }
   if (results.length > 0) {
@@ -115,7 +135,7 @@ async function checkBatchLive(
       mapResultsToSnapshotRows(ctx.runId, results),
     );
   }
-  return results.length;
+  return { written: results.length, firstError };
 }
 
 /**
@@ -123,31 +143,35 @@ async function checkBatchLive(
  * Snapshots are written incrementally after each batch so partial results
  * survive batch failures. ~6s per keyword batch.
  * Billing is handled per-call by the metered client.
+ * Returns the first live-call failure summary (null when every call worked).
  */
 export async function runLiveCheck(
   step: WorkflowStep,
   ctx: CheckContext,
-): Promise<void> {
+): Promise<string | null> {
+  let firstError: string | null = null;
   for (let i = 0; i < ctx.keywords.length; i += KEYWORDS_PER_BATCH) {
     const keywordBatch = ctx.keywords.slice(i, i + KEYWORDS_PER_BATCH);
     const batchTasks = expandToTaskInputs(keywordBatch, ctx.devices);
     const batchIndex = Math.floor(i / KEYWORDS_PER_BATCH);
     const keywordsChecked = i + keywordBatch.length;
 
-    await pgStep(
+    const batch = await pgStep(
       step,
       `live-batch-${batchIndex}`,
       SINGLE_ATTEMPT_STEP_CONFIG,
       async () => {
-        const written = await checkBatchLive(ctx, batchTasks);
+        const outcome = await checkBatchLive(ctx, batchTasks);
         // Progress for the UI; finalize recounts from the DB anyway.
         await RankTrackingRepository.updateRun(ctx.runId, {
           keywordsChecked,
         });
-        return written;
+        return outcome;
       },
     );
+    firstError ??= batch.firstError;
   }
+  return firstError;
 }
 
 // Poll cadence for queued tasks. Standard-priority tasks complete in ~5
@@ -260,6 +284,8 @@ export interface QueuedCheckStats {
   fallbackTasks: number;
   /** Fallback tasks that produced a snapshot. */
   fallbackChecked: number;
+  /** First validation rejection or live-call failure, summarized; else null. */
+  firstError: string | null;
 }
 
 /**
@@ -279,9 +305,12 @@ export async function runQueuedCheck(
   // Post all tasks to the queue, <=100 per request, one metered step each.
   // A failed chunk must not abort the run — earlier chunks were already
   // charged at DataForSEO, so their results have to be collected. The failed
-  // chunk's pairs go to the live fallback instead.
+  // chunk's pairs go to the live fallback instead — unless DataForSEO rejected
+  // the request as malformed: then every later chunk and the live fallback
+  // would fail the same way, so stop posting and record the error.
   let pending: PostedRankCheckTask[] = [];
   const fallback: RankCheckTaskInput[] = [];
+  let firstError: string | null = null;
   for (let i = 0; i < taskInputs.length; i += MAX_TASKS_PER_POST) {
     const chunk = taskInputs.slice(i, i + MAX_TASKS_PER_POST);
     const postIndex = Math.floor(i / MAX_TASKS_PER_POST);
@@ -306,6 +335,10 @@ export async function runQueuedCheck(
         `[rank-check] ${ctx.runId} post-tasks-${postIndex} failed:`,
         error,
       );
+      if (isDeterministicValidationError(error)) {
+        firstError = summarizeRankCheckError(error);
+        break;
+      }
       fallback.push(...chunk);
       continue;
     }
@@ -325,6 +358,7 @@ export async function runQueuedCheck(
     queueCollected: 0,
     fallbackTasks: 0,
     fallbackChecked: 0,
+    firstError,
   };
 
   // Poll until everything is collected or the ~15 minute window closes. A
@@ -378,12 +412,14 @@ export async function runQueuedCheck(
     const batch = stragglers.slice(i, i + KEYWORDS_PER_BATCH);
     const batchIndex = Math.floor(i / KEYWORDS_PER_BATCH);
 
-    stats.fallbackChecked += await pgStep(
+    const outcome = await pgStep(
       step,
       `fallback-batch-${batchIndex}`,
       SINGLE_ATTEMPT_STEP_CONFIG,
       () => checkBatchLive(ctx, batch),
     );
+    stats.fallbackChecked += outcome.written;
+    stats.firstError ??= outcome.firstError;
   }
 
   return stats;

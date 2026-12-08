@@ -12,6 +12,7 @@ import { failRunIfActive } from "@/server/features/rank-tracking/services/rankCh
 import {
   runLiveCheck,
   runQueuedCheck,
+  summarizeRankCheckError,
   type QueuedCheckStats,
 } from "@/server/workflows/rankCheckPaths";
 import { pgStep } from "@/server/workflows/pgStep";
@@ -166,7 +167,7 @@ async function finalizeRankCheckRun(input: {
     return;
   }
 
-  const { keywordsChecked, keywordsTotal } = completed;
+  const { status, keywordsChecked, keywordsTotal } = completed;
 
   // One-line summary per run so fallback rates are visible in Workers Logs.
   // Keys match the PostHog event properties for log/event correlation.
@@ -175,10 +176,10 @@ async function finalizeRankCheckRun(input: {
     : "";
   // Error text can echo vendor/user content — keep it one line and bounded.
   const errorSummary = input.batchError
-    ? ` error="${input.batchError.replace(/\s+/g, " ").slice(0, 200)}"`
+    ? ` error="${summarizeRankCheckError(input.batchError)}"`
     : "";
   console.log(
-    `[rank-check] ${input.runId} completed org=${input.billingCustomer.organizationId} project=${input.projectId} trigger=${input.trigger} keywords=${keywordsChecked}/${keywordsTotal}${queueSummary}${errorSummary}`,
+    `[rank-check] ${input.runId} ${status} org=${input.billingCustomer.organizationId} project=${input.projectId} trigger=${input.trigger} keywords=${keywordsChecked}/${keywordsTotal}${queueSummary}${errorSummary}`,
   );
 
   // Never await PostHog here: shutdown flush can hang past the step timeout
@@ -190,7 +191,7 @@ async function finalizeRankCheckRun(input: {
       organizationId: input.billingCustomer.organizationId,
       properties: {
         project_id: input.projectId,
-        status: "completed",
+        status,
         trigger: input.trigger,
         keywords_checked: keywordsChecked,
         ...(input.queueStats
@@ -336,8 +337,9 @@ export class RankCheckWorkflow extends WorkflowEntrypoint<
         // manual checks stay on the live endpoint for instant results.
         if (trigger === "scheduled") {
           queueStats = await runQueuedCheck(step, checkContext);
+          batchError = queueStats.firstError;
         } else {
-          await runLiveCheck(step, checkContext);
+          batchError = await runLiveCheck(step, checkContext);
         }
       } catch (error) {
         // Batch failure — snapshots for completed batches are already
