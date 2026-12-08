@@ -13,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   autumnCheck: vi.fn(),
   createDataforseoClient: vi.fn(),
   runLiveCheck: vi.fn(),
+  runQueuedCheck: vi.fn(),
+  getSnapshotsForRun: vi.fn(),
+  updateConfig: vi.fn(),
   failRunIfActive: vi.fn(),
   captureServerEvent: vi.fn(),
   isHostedServerAuthMode: vi.fn(),
@@ -34,7 +37,8 @@ vi.mock("@/server/features/rank-tracking/services/rankCheckRunGuards", () => ({
 }));
 vi.mock("@/server/workflows/rankCheckPaths", () => ({
   runLiveCheck: mocks.runLiveCheck,
-  runQueuedCheck: vi.fn(),
+  runQueuedCheck: mocks.runQueuedCheck,
+  summarizeRankCheckError: (error: unknown) => String(error),
 }));
 vi.mock("@/server/workflows/pgStep", () => ({
   pgStep: (
@@ -159,5 +163,96 @@ describe("rank check workflow credit ceiling", () => {
 
     expect(result.keywords).toHaveLength(5);
     expect(mocks.autumnCheck).not.toHaveBeenCalled();
+  });
+});
+
+describe("rank check workflow error propagation", () => {
+  const payload = {
+    runId: "run_1",
+    configId: "config_1",
+    billingCustomer,
+    projectId: "project_1",
+    domain: "example.com",
+    locationCode: 2840,
+    languageCode: "en",
+    devices: "desktop" as const,
+    serpDepth: 10,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getConfigById.mockResolvedValue({ isActive: true });
+    mocks.getRunById.mockResolvedValue({
+      ...activeRun,
+      configId: "config_1",
+      projectId: "project_1",
+      keywordsTotal: 1,
+    });
+    mocks.getKeywordsForConfig.mockResolvedValue([
+      { id: "kw_0", keyword: "keyword 0" },
+    ]);
+    mocks.getSnapshotsForRun.mockResolvedValue([]);
+    mocks.updateRun.mockResolvedValue(undefined);
+    mocks.isHostedServerAuthMode.mockResolvedValue(false);
+    mocks.captureServerEvent.mockResolvedValue(undefined);
+  });
+
+  async function runWorkflow(trigger: "manual" | "scheduled") {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the mocked base class does not inspect Worker constructor context
+    const workflow = new RankCheckWorkflow({} as ExecutionContext, {} as Env);
+    await workflow.run(
+      {
+        instanceId: "run_1",
+        timestamp: new Date(),
+        payload: { ...payload, trigger },
+      },
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- workflow steps are executed directly by the pgStep mock
+      {} as WorkflowStep,
+    );
+  }
+
+  it("fails a live run with no snapshots using the first live-call error", async () => {
+    mocks.runLiveCheck.mockResolvedValue("Invalid Field: 'depth'.");
+
+    await runWorkflow("manual");
+
+    expect(mocks.updateRun).toHaveBeenCalledWith("run_1", {
+      status: "failed",
+      keywordsChecked: 0,
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- vitest asymmetric matcher
+      completedAt: expect.any(String),
+      errorMessage:
+        "Completed 0 of 1 keyword(s). Error: Invalid Field: 'depth'.",
+    });
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
+    expect(mocks.captureServerEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        // oxlint-disable-next-line typescript/no-unsafe-assignment -- vitest asymmetric matcher
+        properties: expect.objectContaining({ status: "failed" }),
+      }),
+    );
+  });
+
+  it("passes the queued path's validation rejection into finalize", async () => {
+    const firstError =
+      "DataForSEO task_post validation rejection (40501): Invalid Field: 'stop_crawl_on_match'.";
+    mocks.runQueuedCheck.mockResolvedValue({
+      queueTasks: 0,
+      queueCollected: 0,
+      fallbackTasks: 0,
+      fallbackChecked: 0,
+      firstError,
+    });
+
+    await runWorkflow("scheduled");
+
+    expect(mocks.updateRun).toHaveBeenCalledWith(
+      "run_1",
+      expect.objectContaining({
+        status: "failed",
+        errorMessage: `Completed 0 of 1 keyword(s). Error: ${firstError}`,
+      }),
+    );
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
   });
 });

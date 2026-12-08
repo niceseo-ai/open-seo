@@ -1,6 +1,5 @@
 import { z } from "zod";
 import {
-  SerpApiStopCrawlOnMatchInfo,
   SerpGoogleLocalFinderLiveAdvancedRequestInfo,
   SerpGoogleMapsLiveAdvancedRequestInfo,
   SerpGoogleOrganicLiveAdvancedRequestInfo,
@@ -11,6 +10,7 @@ import { MAX_TASKS_PER_POST } from "@/server/lib/dataforseo/shared";
 import {
   assertOk,
   buildTaskBilling,
+  DataforseoChargedTaskError,
   isNoResultsTask,
   isTaskInProgress,
   parseTaskItems,
@@ -23,24 +23,31 @@ function clampSerpDepth(depth: number): number {
   return Math.min(100, Math.max(10, depth));
 }
 
-/**
- * Stop crawling SERP pages once the target domain is found — DataForSEO only
- * bills the pages crawled, so a page-1 ranking at depth 20 costs one page
- * instead of two. Matching is restricted to organic results and uses
- * with_subdomains, mirroring buildRankCheckResult exactly: without
- * find_targets_in, a sitelink or PAA mention could stop the crawl before the
- * domain's organic listing and record a false "not ranking".
- */
-function stopCrawlOnTarget(targetDomain: string) {
-  return {
-    stop_crawl_on_match: [
-      new SerpApiStopCrawlOnMatchInfo({
-        match_value: targetDomain,
-        match_type: "with_subdomains",
-      }),
-    ],
-    find_targets_in: ["organic"],
+// Rank checks deliberately do NOT send stop_crawl_on_match / find_targets_in.
+// Since Dec 1, 2026 DataForSEO rejects stop_crawl_on_match for Google organic
+// with 40501 "Invalid Field", which failed every rank check task. The full
+// crawl costs a little more for page-1 rankings but is correct:
+// buildRankCheckResult still matches strictly on item.type === "organic", so a
+// sitelink or PAA mention can never be recorded as the ranking.
+//
+// Leaving the fields unset is not enough: dataforseo-client@2.0.19's toJSON()
+// always writes "stop_crawl_on_match": null. This strips both keys from the
+// wire body of every Google organic request.
+function omitUnsupportedGoogleSerpFields<
+  T extends
+    | SerpGoogleOrganicLiveAdvancedRequestInfo
+    | SerpGoogleOrganicTaskPostRequestInfo,
+>(req: T): T {
+  const toJSON = req.toJSON.bind(req);
+  req.toJSON = () => {
+    // toJSON(data) fills the object it is given; its own return is untyped.
+    const out: Record<string, unknown> = {};
+    toJSON(out);
+    delete out.stop_crawl_on_match;
+    delete out.find_targets_in;
+    return out;
   };
+  return req;
 }
 
 // Kept as a hand-written schema: the SDK's BaseSerpApiElementItem type omits
@@ -88,14 +95,16 @@ export async function fetchLiveSerp(input: {
   languageCode: string;
 }): Promise<DataforseoApiResponse<SerpLiveItem[]>> {
   const response = await serpApi().googleOrganicLiveAdvanced([
-    new SerpGoogleOrganicLiveAdvancedRequestInfo({
-      keyword: input.keyword,
-      location_code: input.locationCode,
-      language_code: input.languageCode,
-      device: "desktop",
-      os: "windows",
-      depth: 100,
-    }),
+    omitUnsupportedGoogleSerpFields(
+      new SerpGoogleOrganicLiveAdvancedRequestInfo({
+        keyword: input.keyword,
+        location_code: input.locationCode,
+        language_code: input.languageCode,
+        device: "desktop",
+        os: "windows",
+        depth: 100,
+      }),
+    ),
   ]);
   const task = assertOk(response);
   return {
@@ -214,22 +223,25 @@ export async function fetchRankCheckSerp(input: {
     ? { location_name: input.locationName }
     : { location_code: input.locationCode };
   const response = await serpApi().googleOrganicLiveAdvanced([
-    new SerpGoogleOrganicLiveAdvancedRequestInfo({
-      keyword: input.keyword,
-      ...locationParams,
-      language_code: input.languageCode,
-      device: input.device,
-      os: input.device === "desktop" ? "windows" : "android",
-      depth,
-      ...stopCrawlOnTarget(input.targetDomain),
-      // Desktop only (+$0.002 a check): without it the AI Overview arrives
-      // without references, so ai_overview_cited could never be set.
-      load_async_ai_overview: input.device === "desktop",
-    }),
+    omitUnsupportedGoogleSerpFields(
+      new SerpGoogleOrganicLiveAdvancedRequestInfo({
+        keyword: input.keyword,
+        ...locationParams,
+        language_code: input.languageCode,
+        device: input.device,
+        os: input.device === "desktop" ? "windows" : "android",
+        depth,
+        // Desktop only (+$0.002 a check): without it the AI Overview arrives
+        // without references, so ai_overview_cited could never be set.
+        load_async_ai_overview: input.device === "desktop",
+      }),
+    ),
   ]);
 
-  // "No Search Results" (40501) is valid for obscure/new keywords — treat as an
-  // empty result set rather than failing the whole rank-tracking run.
+  // A "no search results" status (matched on message text by isNoResultsTask;
+  // DataForSEO has sent it as 40102 and 40501) is valid for obscure/new
+  // keywords — treat it as an empty result set. Other 40501s, such as
+  // "Invalid Field", are request validation failures and still throw.
   const task = assertOk(response, { treatNoResultsAsEmpty: true });
   const items = parseTaskItems(
     "google-organic-live-advanced",
@@ -266,6 +278,7 @@ export async function postRankCheckTasks(input: {
   languageCode: string;
   locationName?: string;
   depth: number;
+  /** Unused since stop_crawl_on_match was dropped; kept so callers compile. */
   targetDomain: string;
 }): Promise<DataforseoApiResponse<PostedRankCheckTask[]>> {
   if (input.tasks.length === 0 || input.tasks.length > MAX_TASKS_PER_POST) {
@@ -279,8 +292,8 @@ export async function postRankCheckTasks(input: {
     ? { location_name: input.locationName }
     : { location_code: input.locationCode };
   const response = await serpApi().googleOrganicTaskPost(
-    input.tasks.map(
-      (task) =>
+    input.tasks.map((task) =>
+      omitUnsupportedGoogleSerpFields(
         new SerpGoogleOrganicTaskPostRequestInfo({
           keyword: task.keyword,
           ...locationParams,
@@ -288,17 +301,15 @@ export async function postRankCheckTasks(input: {
           device: task.device,
           os: task.device === "desktop" ? "windows" : "android",
           depth,
-          // Queued tasks are billed provisionally at full depth at post time;
-          // task_get later reports the reduced actual cost when the crawl
-          // stopped early. We meter customers on the post-time amount —
-          // collection-time metering is a possible future optimization.
-          ...stopCrawlOnTarget(input.targetDomain),
+          // No stop_crawl_on_match: DataForSEO rejects it for Google (see the
+          // note at the top of this file). Billed and metered at post time.
           // Desktop only, see fetchRankCheckSerp.
           load_async_ai_overview: task.device === "desktop",
           // Echoed back on the response entry and task_get; used to map a
           // DataForSEO task id back to our keyword without relying on order.
           tag: `${task.keywordId}:${task.device}`,
         }),
+      ),
     ),
   );
 
@@ -319,6 +330,9 @@ export async function postRankCheckTasks(input: {
   );
   const posted: PostedRankCheckTask[] = [];
   let costUsd = 0;
+  let validationRejection:
+    | { status_code?: number; status_message?: string }
+    | undefined;
   for (const entry of response.tasks ?? []) {
     costUsd += entry.cost ?? 0;
     const tag: unknown = entry.data?.tag;
@@ -327,18 +341,43 @@ export async function postRankCheckTasks(input: {
       console.warn(
         `dataforseo.task_post.rejected-entry (${entry.status_code}): ${entry.status_message}`,
       );
+      if (!validationRejection && isValidationRejection(entry)) {
+        validationRejection = entry;
+      }
       continue;
     }
     posted.push({ ...task, taskId: entry.id });
   }
 
-  return {
-    data: posted,
-    billing: {
-      path: ["v3", "serp", "google", "organic", "task_post"],
-      costUsd,
-    },
+  const billing = {
+    path: ["v3", "serp", "google", "organic", "task_post"],
+    costUsd,
   };
+
+  // Every entry rejected because our request is malformed: the live fallback
+  // and the next chunk would fail the same way, so fail loudly instead.
+  // meterDataforseoCall still meters any cost and maps an unbilled rejection
+  // to VALIDATION_ERROR. Partial acceptance (e.g. 20100 + 40006) still returns
+  // normally so the workflow can fall back for the missing pairs.
+  if (posted.length === 0 && validationRejection) {
+    throw new DataforseoChargedTaskError(
+      `DataForSEO task_post validation rejection (${validationRejection.status_code}): ${validationRejection.status_message ?? "Invalid Field"}`,
+      billing,
+      true,
+    );
+  }
+
+  return { data: posted, billing };
+}
+
+function isValidationRejection(entry: {
+  status_code?: number;
+  status_message?: string;
+}): boolean {
+  return (
+    (entry.status_code === 40501 && !isNoResultsTask(entry)) ||
+    /Invalid Field/i.test(entry.status_message ?? "")
+  );
 }
 
 type RankCheckTaskOutcome =
@@ -350,7 +389,7 @@ type RankCheckTaskOutcome =
  * Collect one queued task's result. Deliberately not metered and not wrapped
  * in the billing envelope: collection is free (the task was charged at
  * task_post), and the task_get response carries the task's settled cost
- * (reduced when stop_crawl_on_match ended the crawl early) — running it
+ * (which can differ from the post-time amount) — running it
  * through the metering seam would charge the customer twice.
  */
 export async function fetchRankCheckTaskResult(input: {

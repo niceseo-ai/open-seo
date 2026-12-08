@@ -5,7 +5,8 @@ type RunRow = NonNullable<
 >;
 
 /**
- * Flip an in-flight rank check to completed from already-written snapshots.
+ * Flip an in-flight rank check to completed from already-written snapshots,
+ * or to failed when it has none.
  *
  * Scheduled DFS checks write snapshots incrementally, then a separate finalize
  * step flips status. If that step dies (telemetry hang, isolate kill, workflow
@@ -15,13 +16,16 @@ type RunRow = NonNullable<
  * When `requireFullCoverage` is true (watchdog / stale reclaim), returns null
  * unless every expected keyword already has a snapshot — so a still-collecting
  * run is left alone. The workflow finalize path passes false and always closes
- * the run (matching prior finalize behavior, including partial/error cases).
+ * the run: partial coverage completes; zero snapshots out of a non-empty
+ * keyword list fails and leaves the config's lastCheckedAt untouched, so a
+ * run that checked nothing never looks like a fresh check.
  */
 export async function completeRankCheckRunFromSnapshots(input: {
   run: RunRow;
   batchError?: string | null;
   requireFullCoverage?: boolean;
 }): Promise<{
+  status: "completed" | "failed";
   keywordsChecked: number;
   keywordsTotal: number;
   completedAt: string;
@@ -52,14 +56,21 @@ export async function completeRankCheckRunFromSnapshots(input: {
     errorMessage = `${incompleteCount} keyword(s) could not be checked`;
   }
 
+  const status =
+    keywordsChecked === 0 && keywordsTotal > 0 ? "failed" : "completed";
+
   // Flipping status away from 'pending'/'running' releases the partial-index
   // slot for the next run. Do this before any telemetry.
   await RankTrackingRepository.updateRun(run.id, {
-    status: "completed",
+    status,
     keywordsChecked,
     completedAt,
     ...(errorMessage ? { errorMessage } : {}),
   });
+
+  if (status === "failed") {
+    return { status, keywordsChecked, keywordsTotal, completedAt };
+  }
 
   // Clear any previous skip reason on success.
   // Note: nextCheckAt is NOT set here — the cron handler advances it eagerly
@@ -69,5 +80,5 @@ export async function completeRankCheckRunFromSnapshots(input: {
     lastSkipReason: null,
   });
 
-  return { keywordsChecked, keywordsTotal, completedAt };
+  return { status, keywordsChecked, keywordsTotal, completedAt };
 }

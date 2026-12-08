@@ -4,8 +4,10 @@ vi.mock("@/server/lib/runtime-env", () => ({
   getRequiredEnvValue: vi.fn(async () => "test-api-key"),
 }));
 
+import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import {
   buildRankCheckResult,
+  fetchLiveSerp,
   fetchRankCheckSerp,
   fetchRankCheckTaskResult,
   postRankCheckTasks,
@@ -74,18 +76,9 @@ describe("rank check task queue", () => {
       ),
     ).toEqual(["https://api.dataforseo.com/v3/serp/google/organic/task_post"]);
 
-    // Every posted task asks DataForSEO to stop crawling at the target's
-    // organic listing — that is what cuts the actual crawl cost for ranking
-    // domains without false "not ranking" stops on sitelinks/PAA mentions.
-    const stopCrawl = {
-      stop_crawl_on_match: [
-        { match_value: "example.com", match_type: "with_subdomains" },
-      ],
-      find_targets_in: ["organic"],
-    };
-    expect(
-      parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]),
-    ).toMatchObject([stopCrawl, stopCrawl, stopCrawl]);
+    // DataForSEO rejects stop_crawl_on_match for Google with 40501 Invalid
+    // Field, so no posted task may carry it (or its find_targets_in scope).
+    expectNoStopCrawl(parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]));
     // Only desktop checks pay the async AI Overview fee, which is what
     // returns the overview's cited references.
     expect(
@@ -118,6 +111,53 @@ describe("rank check task queue", () => {
       "organic",
       "task_post",
     ]);
+  });
+
+  it("throws an invalid-field charged error when every entry is a validation rejection", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        status_code: 20000,
+        tasks: [
+          {
+            id: "task-a",
+            status_code: 40501,
+            status_message: "Invalid Field: 'stop_crawl_on_match'.",
+            cost: 0,
+            data: { tag: "kw-1:desktop" },
+          },
+          {
+            id: "task-b",
+            status_code: 40501,
+            status_message: "Invalid Field: 'stop_crawl_on_match'.",
+            cost: 0,
+            data: { tag: "kw-1:mobile" },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const error = await postRankCheckTasks({
+      tasks: [
+        { keyword: "alpha", keywordId: "kw-1", device: "desktop" },
+        { keyword: "alpha", keywordId: "kw-1", device: "mobile" },
+      ],
+      locationCode: 2840,
+      languageCode: "en",
+      depth: 20,
+      targetDomain: "example.com",
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(DataforseoChargedTaskError);
+    expect(error).toMatchObject({
+      isInvalidField: true,
+      message:
+        "DataForSEO task_post validation rejection (40501): Invalid Field: 'stop_crawl_on_match'.",
+      billing: {
+        path: ["v3", "serp", "google", "organic", "task_post"],
+        costUsd: 0,
+      },
+    });
   });
 
   it("posts a billed batch once when DataForSEO answers HTTP 5xx", async () => {
@@ -342,11 +382,54 @@ describe("live rank check AI Overview fee", () => {
       });
     }
 
-    expect(
-      fetchMock.mock.calls.map((call) => parseDataforseoRequestBody(call[1])),
-    ).toMatchObject([
+    const bodies = fetchMock.mock.calls.map((call) =>
+      parseDataforseoRequestBody(call[1]),
+    );
+    expect(bodies).toMatchObject([
       [{ device: "desktop", load_async_ai_overview: true }],
       [{ device: "mobile", load_async_ai_overview: false }],
     ]);
+    for (const body of bodies) expectNoStopCrawl(body);
   });
 });
+
+describe("live SERP snapshot request", () => {
+  it("omits stop_crawl_on_match and find_targets_in from the wire body", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        status_code: 20000,
+        tasks: [
+          {
+            id: "live-1",
+            status_code: 20000,
+            cost: 0.002,
+            path: ["v3", "serp", "google", "organic", "live", "advanced"],
+            result: [{ items: [] }],
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchLiveSerp({
+      keyword: "alpha",
+      locationCode: 2840,
+      languageCode: "en",
+    });
+
+    expectNoStopCrawl(parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]));
+  });
+});
+
+// dataforseo-client's toJSON() writes "stop_crawl_on_match": null even when the
+// field is unset, and DataForSEO rejects the key itself. The key must be absent.
+function expectNoStopCrawl(body: unknown) {
+  expect(Array.isArray(body)).toBe(true);
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- request body is parsed JSON
+  const entries = body as Record<string, unknown>[];
+  expect(entries.length).toBeGreaterThan(0);
+  for (const entry of entries) {
+    expect(Object.hasOwn(entry, "stop_crawl_on_match")).toBe(false);
+    expect(Object.hasOwn(entry, "find_targets_in")).toBe(false);
+  }
+}
