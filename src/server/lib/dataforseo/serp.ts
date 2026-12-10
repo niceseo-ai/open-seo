@@ -176,14 +176,25 @@ function aiOverviewCitesTarget(items: SerpLiveItem[], target: string): boolean {
   return false;
 }
 
+// Since Dec 2026 DataForSEO reports organic results as domain "google.com" with
+// a google.com/goto?url=<token> link; the real site is only in breadcrumb
+// ("https://www.site.ca › page"), so unwrap it before matching the client.
+function organicSite(item: SerpLiveItem) {
+  const href = item.breadcrumb?.trim().split(/\s/)[0] ?? "";
+  if (item.domain?.toLowerCase() === "google.com" && URL.canParse(href))
+    return { domain: new URL(href).hostname, url: href };
+  return { domain: item.domain, url: item.url };
+}
+
 export function buildRankCheckResult(
   input: { keywordId: string; keyword: string; targetDomain: string },
   items: SerpLiveItem[],
 ): RankCheckResult {
   const target = input.targetDomain.toLowerCase();
   const organicMatch = items.find((item) => {
-    if (item.type !== "organic" || item.domain == null) return false;
-    const domain = item.domain.toLowerCase();
+    if (item.type !== "organic") return false;
+    const domain = organicSite(item).domain?.toLowerCase();
+    if (domain == null) return false;
     return domain === target || domain.endsWith(`.${target}`);
   });
 
@@ -203,7 +214,7 @@ export function buildRankCheckResult(
     position: organicMatch
       ? (organicMatch.rank_group ?? organicMatch.rank_absolute ?? null)
       : null,
-    url: organicMatch?.url ?? null,
+    url: organicMatch ? (organicSite(organicMatch).url ?? null) : null,
     serpFeatures,
   };
 }
