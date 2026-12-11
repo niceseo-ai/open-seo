@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   getLatestResults: vi.fn(),
   getTrend: vi.fn(),
   getPromptResults: vi.fn(),
+  getEngineCoverage: vi.fn(),
   runAiVisibilityCheck: vi.fn(),
   enqueueManualAiVisibilityCheck: vi.fn(),
   captureServerEvent: vi.fn(),
@@ -35,6 +36,7 @@ vi.mock("@/server/features/ai-visibility/services/aiVisibilityResults", () => ({
   getLatestResults: mocks.getLatestResults,
   getTrend: mocks.getTrend,
   getPromptResults: mocks.getPromptResults,
+  getEngineCoverage: mocks.getEngineCoverage,
 }));
 vi.mock(
   "@/server/features/ai-visibility/services/runAiVisibilityCheck",
@@ -60,6 +62,12 @@ describe("ai visibility MCP tools", () => {
       languageCode: "en",
     });
     mocks.captureServerEvent.mockResolvedValue(undefined);
+    mocks.getEngineCoverage.mockResolvedValue({
+      expected: ["chat_gpt"],
+      succeeded: ["chat_gpt"],
+      failed: [],
+      complete: true,
+    });
   });
 
   it("trend tool never calls the run path", async () => {
@@ -123,9 +131,15 @@ describe("ai visibility MCP tools", () => {
 
     expect(mocks.getPromptResults).not.toHaveBeenCalled();
     expect(JSON.stringify(explicitFalse)).toBe(JSON.stringify(result));
-    // Captured from the tool before includePromptResults existed.
+    // Captured from the tool before includePromptResults existed; the only
+    // later change is the added top-level engineCoverage key.
+    expect(mocks.getEngineCoverage).toHaveBeenCalledWith(
+      projectId,
+      undefined,
+      "run_1",
+    );
     expect(JSON.stringify(result)).toMatchInlineSnapshot(
-      `"{"content":[{"type":"text","text":"Tracked AI visibility for Acme\\nFetched at: 2026-09-20T00:00:00.000Z\\nTotal mentions: 4\\nShare of voice: 25%\\nPrompts with brand: 1 / 2\\nTrend runs: 1\\n\\nHermes AI observations: missing; 0 saved ChatGPT answers; measured unknown; run unknown. External observations unavailable: agency feed is not configured."}],"structuredContent":{"measured":true,"source":"dataforseo_llm_mentions","latest":{"measured":true,"source":"dataforseo_llm_mentions","fetchedAt":"2026-09-20T00:00:00.000Z","config":{"id":"22222222-2222-4222-8222-222222222222","brand":"Acme"},"latestRun":{"id":"run_1","totalMentions":4,"partialMentions":false,"shareOfVoicePct":25,"promptsWithBrand":1,"promptsChecked":2}},"trend":{"measured":true,"source":"dataforseo_llm_mentions","configId":"22222222-2222-4222-8222-222222222222","promptSetVersion":1,"runs":[{"id":"run_1"}]},"externalObservations":{"source":"Hermes AI visibility","status":"missing","measuredAt":null,"stale":null,"runStatus":null,"answers":[],"googleScanPresent":false,"comparisonsSupported":false,"note":"No Hermes AI visibility data was provided. Captured answers and Google brand-scan results are unavailable from this feed."},"meta":{"projectId":"11111111-1111-4111-8111-111111111111","url":"https://open-seo.test/p/11111111-1111-4111-8111-111111111111/ai-visibility"}},"_meta":{"projectId":"11111111-1111-4111-8111-111111111111","url":"https://open-seo.test/p/11111111-1111-4111-8111-111111111111/ai-visibility"}}"`,
+      `"{"content":[{"type":"text","text":"Tracked AI visibility for Acme\\nFetched at: 2026-09-20T00:00:00.000Z\\nTotal mentions: 4\\nShare of voice: 25%\\nPrompts with brand: 1 / 2\\nTrend runs: 1\\n\\nHermes AI observations: missing; 0 saved ChatGPT answers; measured unknown; run unknown. External observations unavailable: agency feed is not configured."}],"structuredContent":{"measured":true,"source":"dataforseo_llm_mentions","latest":{"measured":true,"source":"dataforseo_llm_mentions","fetchedAt":"2026-09-20T00:00:00.000Z","config":{"id":"22222222-2222-4222-8222-222222222222","brand":"Acme"},"latestRun":{"id":"run_1","totalMentions":4,"partialMentions":false,"shareOfVoicePct":25,"promptsWithBrand":1,"promptsChecked":2}},"trend":{"measured":true,"source":"dataforseo_llm_mentions","configId":"22222222-2222-4222-8222-222222222222","promptSetVersion":1,"runs":[{"id":"run_1"}]},"engineCoverage":{"expected":["chat_gpt"],"succeeded":["chat_gpt"],"failed":[],"complete":true},"externalObservations":{"source":"Hermes AI visibility","status":"missing","measuredAt":null,"stale":null,"runStatus":null,"answers":[],"googleScanPresent":false,"comparisonsSupported":false,"note":"No Hermes AI visibility data was provided. Captured answers and Google brand-scan results are unavailable from this feed."},"meta":{"projectId":"11111111-1111-4111-8111-111111111111","url":"https://open-seo.test/p/11111111-1111-4111-8111-111111111111/ai-visibility"}},"_meta":{"projectId":"11111111-1111-4111-8111-111111111111","url":"https://open-seo.test/p/11111111-1111-4111-8111-111111111111/ai-visibility"}}"`,
     );
   });
 
@@ -175,6 +189,12 @@ describe("ai visibility MCP tools", () => {
       runId,
     );
     expect(result.structuredContent).toMatchObject({ promptResults });
+    // Coverage is computed for the same run as the promptResults.
+    expect(mocks.getEngineCoverage).toHaveBeenCalledWith(
+      projectId,
+      configId,
+      "run_1",
+    );
     expect(textContent(result)).toContain(
       "Prompt results (run run_1):\n- best plumber: named by chatgpt",
     );

@@ -31,6 +31,10 @@ export interface RankTrackingDeviceResult {
   previousPosition: number | null;
   rankingUrl: string | null;
   serpFeatures: string[];
+  /** Run that wrote this position; null when the device was never checked.
+   * Always set by the server read model; optional for client-built rows. */
+  runId?: string | null;
+  checkedAt?: string | null;
 }
 
 export interface RankTrackingRow {

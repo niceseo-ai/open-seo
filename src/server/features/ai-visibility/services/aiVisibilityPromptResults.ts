@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PROMPT_EXPLORER_MODELS } from "@/types/schemas/ai-search";
 
 export const PROMPT_RESULT_ANSWER_MAX_CHARS = 1500;
 
@@ -25,6 +26,8 @@ const storedModelResultSchema = z.object({
 });
 
 const storedDetailSchema = z.object({
+  sweep: z.string().nullish(),
+  models: z.array(z.string()).nullish(),
   prompts: z.array(
     z.object({
       promptId: z.string(),
@@ -195,6 +198,75 @@ export function extractPromptResults(
       namedByModel,
       undecidedByModel,
     },
+  };
+}
+
+export type EngineCoverage = {
+  expected: string[];
+  succeeded: string[];
+  failed: string[];
+  complete: boolean;
+};
+
+const REAL_ENGINES: ReadonlySet<string> = new Set(PROMPT_EXPLORER_MODELS);
+
+// One engine answered one question: every stored answer from it succeeded,
+// has text, and got a decided name check (undecided is not a measurement).
+function engineAnswered(
+  results: ReadonlyArray<z.infer<typeof storedModelResultSchema>>,
+  engine: string,
+): boolean {
+  const own = results.filter((result) => result.model === engine);
+  return (
+    own.length > 0 &&
+    own.every(
+      (result) =>
+        result.status === "success" &&
+        Boolean(result.text?.trim()) &&
+        typeof result.brandMentioned === "boolean",
+    )
+  );
+}
+
+/**
+ * Which engines answered every question of one stored run. Expected engines
+ * are the run's own models plus the config's current ones. Only a full sweep
+ * with at least one question can be complete; pulse, legacy or unreadable
+ * detail reports every expected engine as failed.
+ */
+export function computeEngineCoverage(
+  detail: string | null,
+  configEngines: readonly string[],
+  activePrompts?: ReadonlyArray<{ id: string; prompt: string }>,
+): EngineCoverage {
+  const parsed = parseDetail(detail);
+  const expected = [
+    ...new Set([...configEngines, ...(parsed?.models ?? [])]),
+  ].filter((engine) => REAL_ENGINES.has(engine));
+  const prompts =
+    parsed?.sweep === "full" && parsed.prompts.length > 0 ? parsed.prompts : [];
+  const questions = new Map(prompts.map((p) => [p.promptId, p.prompt]));
+  const matched =
+    questions.size === prompts.length &&
+    prompts.every((p) => p.promptId.trim() && p.prompt.trim()) &&
+    (!activePrompts ||
+      (questions.size === activePrompts.length &&
+        activePrompts.every((p) => questions.get(p.id) === p.prompt)));
+  const succeeded =
+    !matched || prompts.length === 0
+      ? []
+      : expected.filter((engine) =>
+          prompts.every(
+            (prompt) =>
+              !prompt.error && engineAnswered(prompt.results ?? [], engine),
+          ),
+        );
+  const failed = expected.filter((engine) => !succeeded.includes(engine));
+  return {
+    expected,
+    succeeded,
+    failed,
+    complete: expected.length > 0 && failed.length === 0,
   };
 }
 

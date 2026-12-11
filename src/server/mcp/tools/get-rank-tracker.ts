@@ -48,7 +48,7 @@ export const getRankTrackerTool = {
   config: {
     title: "Get rank tracker",
     description:
-      "Read-only access to rank tracker configs and their latest results. With `trackerId`, returns config + latest snapshot per keyword, including `trackingKeywordId` for removals. Without it, lists all trackers in the project. Uses no credits. Use create_rank_tracker when no tracker exists; then use add_rank_tracking_keywords, remove_rank_tracking_keywords, estimate_rank_tracker_cost, or run_rank_tracker to manage it. `lastCheckedAt` shows native position freshness. Includes separate stored Hermes observations from the agency feed; unknown collector method/device/depth cannot support rank-change comparisons.",
+      "Read-only access to rank tracker configs and their latest results. With `trackerId`, returns config + latest snapshot per keyword, including `trackingKeywordId` for removals. Without it, lists all trackers in the project. Uses no credits. Use create_rank_tracker when no tracker exists; then use add_rank_tracking_keywords, remove_rank_tracking_keywords, estimate_rank_tracker_cost, or run_rank_tracker to manage it. `lastCheckedAt` shows native position freshness. Each row's `desktop`/`mobile` carries the `runId` and `checkedAt` of the snapshot shown (null when never checked); compare them with `results.run` (`id`, `status`, `completedAt`, `isSubsetRun`) to reject partial or older rows. Includes separate stored Hermes observations from the agency feed; unknown collector method/device/depth cannot support rank-change comparisons.",
     inputSchema,
     outputSchema: z
       .object({
@@ -63,6 +63,8 @@ export const getRankTrackerTool = {
                 lastCheckedAt: z.string().nullable(),
                 status: z.enum(["pending", "running", "completed", "failed"]),
                 errorMessage: z.string().nullable(),
+                completedAt: z.string().nullable(),
+                isSubsetRun: z.boolean(),
               })
               .nullable(),
           })
@@ -79,7 +81,10 @@ export const getRankTrackerTool = {
   },
   handler: withMcpProjectAuth(async (args: Args, context) => {
     const feed = await fetchExternalAgencyMetrics(context.project.domain);
-    const externalObservations = parseExternalRankObservations(feed.rank, new Date());
+    const externalObservations = parseExternalRankObservations(
+      feed.rank,
+      new Date(),
+    );
     const externalText = `Hermes observations: ${externalObservations.status}; measured ${externalObservations.updatedAt ?? "unknown"}; ${externalObservations.rows.length} keyword/country rows. ${feed.error ?? externalObservations.note}`;
     if (!args.trackerId) {
       const configs = await RankTrackingService.getConfigs(args.projectId);

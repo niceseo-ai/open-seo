@@ -1,12 +1,15 @@
 import { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
 import { AppError } from "@/server/lib/errors";
 import {
+  computeEngineCoverage,
   extractPromptResults,
+  type EngineCoverage,
   type PromptResults,
 } from "@/server/features/ai-visibility/services/aiVisibilityPromptResults";
 import {
   parseCompetitorsJson,
   parsePlatformsJson,
+  promptExplorerModelsForPlatforms,
 } from "@/shared/ai-visibility";
 import type {
   AiVisibilityLatestResults,
@@ -303,6 +306,44 @@ export async function getPromptResults(
     completedAt: run.finishedAt,
     promptSetVersion: run.promptSetVersion,
   });
+}
+
+/**
+ * Engine coverage of one completed run (the latest when runId is omitted),
+ * from its stored per-question answers. No run: every expected engine failed.
+ */
+export async function getEngineCoverage(
+  projectId: string,
+  configId?: string,
+  runId?: string | null,
+): Promise<EngineCoverage> {
+  // Null pins a response with no run, even if a check finishes during this read.
+  const run =
+    runId === null
+      ? null
+      : await resolveCompletedRun(projectId, configId, runId);
+  const config = await resolveConfig(projectId, configId ?? run?.configId);
+  const configEngines = config
+    ? promptExplorerModelsForPlatforms(parsePlatformsJson(config.platforms))
+    : [];
+  if (
+    !config ||
+    !run ||
+    !config.isActive ||
+    !run.promptSetVersion ||
+    run.promptSetVersion !== config.promptSetVersion ||
+    run.error
+  ) {
+    return computeEngineCoverage(run?.detail ?? null, configEngines, []);
+  }
+  const active = await AiVisibilityRepository.getActivePromptsForConfig(
+    config.id,
+  );
+  return computeEngineCoverage(
+    run.detail,
+    configEngines,
+    run.promptsChecked === active.length ? active : [],
+  );
 }
 
 /** Latest completed-run summary for agency score export. */

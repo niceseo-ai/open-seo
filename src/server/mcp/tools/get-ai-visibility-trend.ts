@@ -3,6 +3,7 @@ import { parseExternalAiVisibility } from "./externalAiVisibility";
 import { z } from "zod";
 import { formatPromptResultLines } from "@/server/features/ai-visibility/services/aiVisibilityPromptResults";
 import {
+  getEngineCoverage,
   getLatestResults,
   getPromptResults,
   getTrend,
@@ -59,7 +60,7 @@ export const getAiVisibilityTrendTool = {
   config: {
     title: "Get AI visibility trend",
     description:
-      "Read-only view of tracked AI visibility runs and deltas for a project. Uses stored check results only — never triggers a new run and uses no credits. Deltas appear only between consecutive completed runs with the same prompt-set version; a prompt change starts a new baseline. When nothing has been measured yet, reports not measured — never zero-filled numbers. Also reads separately labeled Hermes ChatGPT answers and Google brand-scan availability from the existing agency feed; no comparisons are inferred across these sources.",
+      "Read-only view of tracked AI visibility runs and deltas for a project. Uses stored check results only — never triggers a new run and uses no credits. Deltas appear only between consecutive completed runs with the same prompt-set version; a prompt change starts a new baseline. When nothing has been measured yet, reports not measured — never zero-filled numbers. Also reads separately labeled Hermes ChatGPT answers and Google brand-scan availability from the existing agency feed; no comparisons are inferred across these sources. `engineCoverage` lists, for the run reported on (the promptResults run when requested, else the latest completed run), which expected engines answered every question. A decided low-confidence grade counts as an answer. An undecided grade or invalid run can also put an engine in `failed`. Only a full sweep of the current prompts can be `complete`.",
     inputSchema,
     outputSchema: z
       .object({
@@ -67,6 +68,12 @@ export const getAiVisibilityTrendTool = {
         source: z.literal("dataforseo_llm_mentions"),
         latest: looseObjectOutputSchema.nullable(),
         trend: looseObjectOutputSchema,
+        engineCoverage: z.object({
+          expected: z.array(z.string()),
+          succeeded: z.array(z.string()),
+          failed: z.array(z.string()),
+          complete: z.boolean(),
+        }),
         ...optionalMetaOutputSchema,
       })
       .passthrough(),
@@ -85,6 +92,13 @@ export const getAiVisibilityTrendTool = {
         ? getPromptResults(args.projectId, args.configId, args.runId)
         : undefined,
     ]);
+    // Same run the response reports on: the requested promptResults run, else
+    // the latest completed run read above (pinned by id when one exists).
+    const engineCoverage = await getEngineCoverage(
+      args.projectId,
+      args.configId,
+      promptResults?.runId ?? latest.latestRun?.id ?? null,
+    );
 
     const externalObservations = parseExternalAiVisibility(
       feed.ai,
@@ -137,6 +151,7 @@ export const getAiVisibilityTrendTool = {
         source: "dataforseo_llm_mentions" as const,
         latest,
         trend,
+        engineCoverage,
         externalObservations,
         // Key only present on request so the default output stays unchanged.
         ...(promptResults === undefined ? {} : { promptResults }),

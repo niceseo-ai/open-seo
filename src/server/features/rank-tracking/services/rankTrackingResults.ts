@@ -29,6 +29,8 @@ export async function getLatestResults(
     lastCheckedAt: string | null;
     status: "pending" | "running" | "completed" | "failed";
     errorMessage: string | null;
+    completedAt: string | null;
+    isSubsetRun: boolean;
   } | null;
 }> {
   const days = PERIOD_DAYS[comparePeriod];
@@ -140,6 +142,8 @@ export async function getLatestResults(
           lastCheckedAt: latestStartedAt,
           status: latestRun.status,
           errorMessage: latestRun.errorMessage,
+          completedAt: latestRun.completedAt ?? null,
+          isSubsetRun: latestRun.isSubsetRun ?? false,
         }
       : null,
   };
@@ -166,6 +170,8 @@ function createEmptyDeviceResult(
     previousPosition,
     rankingUrl: null,
     serpFeatures: [],
+    runId: null,
+    checkedAt: null,
   };
 }
 
@@ -178,5 +184,9 @@ function toDeviceResult(
     previousPosition,
     rankingUrl: snapshot.url,
     serpFeatures: parseSerpFeatures(snapshot.serpFeatures),
+    // Which completed run wrote this position, so callers can reject rows
+    // carried over from an older or subset run.
+    runId: snapshot.runId ?? null,
+    checkedAt: snapshot.checkedAt ?? null,
   };
 }

@@ -273,6 +273,8 @@ describe("MCP tool text output (service-backed tools)", () => {
           lastCheckedAt: null,
           status: "failed",
           errorMessage: "Provider request timed out",
+          completedAt: null,
+          isSubsetRun: false,
         },
         rows: [],
       },
