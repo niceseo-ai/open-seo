@@ -331,6 +331,51 @@ describe("get_business_reviews", () => {
     expect(message).not.toContain("ECONNRESET");
   });
 
+  it("keeps the original message and cause on the server error while the client stays redacted", async () => {
+    const raw = "connect ECONNRESET https://api.dataforseo.com token=synthetic";
+    const cause = new Error(raw);
+    const reviewsTaskPost = vi.fn().mockResolvedValue("task-1");
+    mocks.createDataforseoClient.mockReturnValue({
+      business: { reviewsTaskPost },
+    });
+    mocks.fetchBusinessDataTaskResult.mockRejectedValue(cause);
+
+    const serverFailure = getBusinessReviewsTool.handler(
+      { projectId: "project_1", cid: "123" },
+      toolContext,
+    );
+    await expect(serverFailure).rejects.toBeInstanceOf(AppError);
+    await expect(serverFailure).rejects.toMatchObject({
+      code: "INTERNAL_ERROR",
+      message: raw,
+      cause,
+      details: { resumableTaskId: "google:task-1" },
+    });
+
+    const wrapped = instrumentMcpToolHandler(
+      "get_business_reviews",
+      undefined,
+      getBusinessReviewsTool.handler,
+    );
+    const clientFailure = wrapped(
+      { projectId: "project_1", cid: "123" },
+      toolContext,
+    );
+    await expect(clientFailure).rejects.toThrow(
+      'INTERNAL_ERROR The queued task is still collectable — call again with taskId "google:task-1" at no extra cost.',
+    );
+    const clientError = await clientFailure.catch((error: unknown) => error);
+    expect(clientError).toMatchObject({
+      cause: { message: raw, cause, code: "INTERNAL_ERROR" },
+    });
+    if (!(clientError instanceof Error)) {
+      throw new Error("expected the instrumented client error");
+    }
+    expect(clientError.message).not.toContain("synthetic");
+    expect(clientError.message).not.toContain("https://");
+    expect(clientError.message).not.toContain("ECONNRESET");
+  });
+
   it("resumes from a taskId without posting a new task", async () => {
     const reviewsTaskPost = vi.fn();
     mocks.createDataforseoClient.mockReturnValue({

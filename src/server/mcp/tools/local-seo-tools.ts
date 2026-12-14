@@ -102,10 +102,16 @@ async function pollBusinessTask(
     // field so a long or unsafe message cannot strip the only resume handle.
     // Plain failures are wrapped too — rethrowing them drops the id.
     const appError = asAppError(error);
-    throw new AppError(appError?.code ?? "INTERNAL_ERROR", appError?.message, {
-      ...appError?.details,
-      resumableTaskId: publicTaskId,
-    });
+    const wrapped = new AppError(
+      appError?.code ?? "INTERNAL_ERROR",
+      appError?.message ?? (error instanceof Error ? error.message : undefined),
+      {
+        ...appError?.details,
+        resumableTaskId: publicTaskId,
+      },
+    );
+    wrapped.cause = error;
+    throw wrapped;
   }
 }
 
