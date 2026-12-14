@@ -152,6 +152,40 @@ describe("gscClient", () => {
     ).rejects.toBeInstanceOf(GscApiError);
   });
 
+  it("stops reading an oversized Search Console error body", async () => {
+    let pulled = 0;
+    const chunk = new Uint8Array(4_000);
+    chunk.fill(0x78);
+    mocks.fetch.mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (pulled >= 200_000) {
+              controller.close();
+              return;
+            }
+            pulled += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+        }),
+        { status: 500 },
+      ),
+    );
+    const { createGscClient, GscApiError } = await import("./gscClient");
+
+    try {
+      await createGscClient({ userId: "u1" }).listSites();
+      throw new Error("expected listSites to fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(GscApiError);
+      expect(error).toMatchObject({ status: 500 });
+      if (error instanceof GscApiError) {
+        expect(error.body?.length ?? 0).toBeLessThanOrEqual(8_000);
+      }
+    }
+    expect(pulled).toBeLessThanOrEqual(8_000 + chunk.byteLength);
+  });
+
   it("maps 429 to a rate-limit GscApiError", async () => {
     mocks.fetch.mockResolvedValue(jsonResponse({ error: "slow down" }, 429));
     const { createGscClient } = await import("./gscClient");

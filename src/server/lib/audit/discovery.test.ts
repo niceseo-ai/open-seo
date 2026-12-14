@@ -138,3 +138,88 @@ describe("discoverUrls SSRF guard on robots.txt and sitemap redirects", () => {
     expect(result.urls).toEqual(["https://example.com/a"]);
   });
 });
+
+describe("discoverUrls robots.txt body cap", () => {
+  const capBytes = 500 * 1024;
+
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the first 500 KiB and stops reading a larger robots.txt", async () => {
+    let pulled = 0;
+    const chunk = new Uint8Array(64 * 1024);
+    chunk.fill(0x0a);
+    const totalBytes = capBytes + 128 * 1024;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled >= totalBytes) {
+          controller.close();
+          return;
+        }
+        pulled += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    });
+
+    const result = await discoverUrls(
+      "https://example.com",
+      10,
+      async (url) => {
+        if (url.endsWith("/robots.txt")) {
+          return {
+            response: new Response(stream, { status: 200 }),
+            url,
+          };
+        }
+        return null;
+      },
+    );
+
+    expect(result.robotsText?.length).toBe(capBytes);
+    // One extra chunk may already be queued when cancel runs. The full body
+    // is larger than that, so a read-everything implementation fails here.
+    expect(pulled).toBeGreaterThan(capBytes);
+    expect(pulled).toBeLessThan(totalBytes);
+  });
+});
+
+describe("discoverUrls sitemap non-OK body", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("cancels a non-OK sitemap response body", async () => {
+    let cancels = 0;
+    const result = await discoverUrls(
+      "https://example.com",
+      10,
+      async (url) => {
+        if (!url.endsWith("/sitemap.xml")) return null;
+        return {
+          url,
+          response: new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("<html>no</html>"));
+              },
+              cancel() {
+                cancels += 1;
+              },
+            }),
+            { status: 404, headers: { "content-type": "text/html" } },
+          ),
+        };
+      },
+    );
+
+    expect(result.urls).toEqual([]);
+    expect(cancels).toBe(1);
+  });
+});

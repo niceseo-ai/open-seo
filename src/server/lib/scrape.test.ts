@@ -48,6 +48,47 @@ describe("readPages SSRF guard", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("cancels a redirect body before following the validated hop", async () => {
+    let cancelled = false;
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.includes("cloudflare-dns.com")) {
+        return Response.json({
+          Status: 0,
+          Answer: [{ type: 1, data: "93.184.216.34" }],
+        });
+      }
+      if (url === "https://example.com/" || url === "https://example.com") {
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              controller.enqueue(new Uint8Array([1]));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 302, headers: { location: "https://example.com/home" } },
+        );
+      }
+      return new Response("<title>Home</title><p>Hello from the homepage</p>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    });
+
+    const result = await readPages(["https://example.com/"]);
+
+    expect(cancelled).toBe(true);
+    expect(result.blocked).toBe(false);
+    expect(result.pages[0]?.title).toBe("Home");
+  });
+
   it("returns blocked for an empty URL list without fetching", async () => {
     const result = await readPages([]);
 

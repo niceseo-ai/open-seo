@@ -111,6 +111,9 @@ export async function crawlPage(
     if (statusCode >= 300 && statusCode < 400) {
       const location = response.headers.get("location");
       const redirectUrl = location ? normalizeUrl(location, url) : null;
+      // The redirect target is fetched later as its own page. Leaving this
+      // body open holds a Worker connection for every hop.
+      await discardUnreadBody(response);
       return emptyPageResult({
         url,
         statusCode,
@@ -129,6 +132,11 @@ export async function crawlPage(
     // Cap what we read: the first 1 MiB still contains the SEO metadata and
     // navigation needed by the audit in normal documents.
     const body = isHtml ? await readTextUpTo(response, MAX_HTML_BYTES) : "";
+    if (!isHtml) {
+      // PDFs, images, and other non-HTML responses are not parsed. Cancel
+      // them or a crawl of asset-heavy pages pins one connection each.
+      await discardUnreadBody(response);
+    }
     const fetchClass = classifyFetch(
       statusCode,
       response.headers,
@@ -227,6 +235,14 @@ export async function crawlPage(
   }
 }
 
+async function discardUnreadBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The page result is already decided. A cancel failure must not hide it.
+  }
+}
+
 async function readTextUpTo(response: Response, maxBytes: number) {
   if (!response.body) return "";
 
@@ -239,6 +255,7 @@ async function readTextUpTo(response: Response, maxBytes: number) {
     while (bytesRead < maxBytes) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value || value.byteLength === 0) continue;
 
       const remaining = maxBytes - bytesRead;
       const chunk =
@@ -247,12 +264,19 @@ async function readTextUpTo(response: Response, maxBytes: number) {
       parts.push(decoder.decode(chunk, { stream: true }));
 
       if (bytesRead >= maxBytes) {
-        await reader.cancel();
+        await reader.cancel().catch(() => undefined);
         break;
       }
     }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   } finally {
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch {
+      // cancel() can release the lock before we get here.
+    }
   }
 
   parts.push(decoder.decode());

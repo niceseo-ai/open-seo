@@ -8,6 +8,8 @@ const GSC_API_BASE = "https://www.googleapis.com/webmasters/v3";
 const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 /** A hung Google endpoint must not stall MCP tools, score exports or crons. */
 const GSC_REQUEST_TIMEOUT_MS = 30_000;
+/** Error pages are only used for a short message. Don't buffer the rest. */
+const MAX_ERROR_BODY_BYTES = 8_000;
 
 /** A GSC REST call returned a non-2xx status. `status` drives user-facing messaging. */
 export type GscSite = {
@@ -78,6 +80,45 @@ function messageForStatus(status: number, body: string): string {
   return `Search Console API error (${status}): ${body.slice(0, 300)}`;
 }
 
+/** Read at most maxBytes, then cancel. Copies each chunk before the next read. */
+async function readLimitedText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const room = maxBytes - total;
+      const piece = value.byteLength > room ? value.subarray(0, room) : value;
+      chunks.push(piece.slice());
+      total += piece.byteLength;
+      if (piece.byteLength < value.byteLength) break;
+    }
+    // A body that lands exactly on the cap can still have unread bytes.
+    // A late cancel error must not discard the prefix already captured.
+    if (total >= maxBytes) await reader.cancel().catch(() => undefined);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // cancel() can release the lock before we get here.
+    }
+  }
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(joined);
+}
+
 /** Free Google Search Console client. Unlike the DataForSEO client it does NOT
  *  meter credits — GSC is first-party data with no per-call cost. Access tokens
  *  are minted (and auto-refreshed) by Better Auth from the connector's stored
@@ -135,11 +176,14 @@ export function createGscClient(opts: {
       if (!response.ok) {
         // Swallow only a non-timeout read failure: a timed-out error body
         // must reach the catch below and map to status 0, not to this status.
-        const body = await response.text().catch((error: unknown) => {
+        let body = "";
+        try {
+          body = await readLimitedText(response, MAX_ERROR_BODY_BYTES);
+        } catch (error: unknown) {
           const name = error instanceof Error ? error.name : "";
           if (name === "TimeoutError" || name === "AbortError") throw error;
-          return "";
-        });
+          body = "";
+        }
         throw new GscApiError(
           response.status,
           messageForStatus(response.status, body),
