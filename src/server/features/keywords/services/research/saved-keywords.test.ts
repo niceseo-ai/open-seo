@@ -230,6 +230,55 @@ describe("saved keyword service", () => {
     expect(result.savedKeywordIds).toEqual(["saved_us"]);
   });
 
+  it("merges duplicate metrics and keeps a measured zero volume", async () => {
+    mocks.saveKeywordsToProject.mockResolvedValue([savedKeywordRow]);
+    mocks.upsertKeywordMetric.mockResolvedValue(undefined);
+    const { saveKeywords } = await import("./saved-keywords");
+
+    await saveKeywords({
+      projectId: "project_1",
+      keywords: ["technical seo"],
+      locationCode: 2840,
+      languageCode: "en",
+      tagMode: "append",
+      metrics: [
+        {
+          keyword: "Technical SEO",
+          searchVolume: 0,
+          cpc: null,
+          competition: null,
+          keywordDifficulty: null,
+          intent: "unknown",
+          monthlySearches: [],
+        },
+        {
+          keyword: "technical seo",
+          searchVolume: null,
+          cpc: 1.25,
+          competition: 0.4,
+          keywordDifficulty: 12,
+          intent: "informational",
+          monthlySearches: [{ year: 2026, month: 3, searchVolume: 0 }],
+        },
+      ],
+    });
+
+    expect(mocks.upsertKeywordMetric).toHaveBeenCalledWith({
+      projectId: "project_1",
+      keyword: "technical seo",
+      locationCode: 2840,
+      languageCode: "en",
+      searchVolume: 0,
+      cpc: 1.25,
+      competition: 0.4,
+      keywordDifficulty: 12,
+      intent: "informational",
+      monthlySearchesJson: JSON.stringify([
+        { year: 2026, month: 3, searchVolume: 0 },
+      ]),
+    });
+  });
+
   it("rejects replace mode without replacement tags", async () => {
     mocks.saveKeywordsToProject.mockResolvedValue([savedKeywordRow]);
     const { saveKeywords } = await import("./saved-keywords");

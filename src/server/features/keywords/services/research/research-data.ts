@@ -6,11 +6,16 @@ import type { BillingCustomerContext } from "@/server/billing/subscription";
 import type { CreditFeature } from "@/shared/billing-credit-features";
 import { createDataforseoClient } from "@/server/lib/dataforseo";
 import {
+  mergeEnrichedKeyword,
   normalizeIntent,
   normalizeKeyword,
   type EnrichedKeyword,
 } from "./helpers";
 import type { KeywordSource } from "./selection";
+
+function finiteOrNull(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
 
 type FetchResearchRowsParams = {
   seedKeyword: string;
@@ -24,38 +29,53 @@ type FetchResearchRowsParams = {
   creditFeature?: CreditFeature;
 };
 
-function mapKeywordDataItems(items: LabsKeywordDataItem[]): EnrichedKeyword[] {
+export function mapKeywordDataItems(
+  items: LabsKeywordDataItem[],
+): EnrichedKeyword[] {
   const rows: EnrichedKeyword[] = [];
-  const seen = new Set<string>();
+  const indexByKeyword = new Map<string, number>();
 
   for (const item of items) {
     const keyword = item.keyword;
     if (!keyword) continue;
 
     const normalized = normalizeKeyword(keyword);
-    if (seen.has(normalized)) continue;
-    seen.add(normalized);
+    if (!normalized) continue;
 
     // The clickstream-normalized block only exists when the caller opted into
     // clickstream data (it doubles the request cost); prefer it when present.
-    const keywordInfo = item.keyword_info_normalized_with_clickstream
-      ?.search_volume
-      ? item.keyword_info_normalized_with_clickstream
-      : item.keyword_info;
+    // `0` is a real volume — a truthiness check would drop the paid block and
+    // show the unrefined volume (or null) instead.
+    const clickstreamInfo = item.keyword_info_normalized_with_clickstream;
+    const clickstreamVolume = clickstreamInfo?.search_volume;
+    const usesClickstream =
+      typeof clickstreamVolume === "number" &&
+      Number.isFinite(clickstreamVolume);
+    const keywordInfo = usesClickstream ? clickstreamInfo : item.keyword_info;
 
-    rows.push({
+    const mapped: EnrichedKeyword = {
       keyword: normalized,
-      searchVolume: keywordInfo?.search_volume ?? null,
+      searchVolume: finiteOrNull(keywordInfo?.search_volume),
       trend: (keywordInfo?.monthly_searches ?? []).map((entry) => ({
         year: entry.year ?? 0,
         month: entry.month ?? 0,
-        searchVolume: entry.search_volume ?? 0,
+        searchVolume: finiteOrNull(entry.search_volume) ?? 0,
       })),
-      cpc: item.keyword_info?.cpc ?? null,
-      competition: item.keyword_info?.competition ?? null,
-      keywordDifficulty: item.keyword_properties?.keyword_difficulty ?? null,
+      cpc: finiteOrNull(item.keyword_info?.cpc),
+      competition: finiteOrNull(item.keyword_info?.competition),
+      keywordDifficulty: finiteOrNull(
+        item.keyword_properties?.keyword_difficulty,
+      ),
       intent: normalizeIntent(item.search_intent_info?.main_intent),
-    });
+    };
+    const existingIndex = indexByKeyword.get(normalized);
+    if (existingIndex == null) {
+      indexByKeyword.set(normalized, rows.length);
+      rows.push(mapped);
+      continue;
+    }
+    const existing = rows[existingIndex];
+    if (existing) rows[existingIndex] = mergeEnrichedKeyword(existing, mapped);
   }
 
   return rows;
@@ -69,30 +89,40 @@ export function mapAdsKeywordItems(
   items: AdsKeywordIdeaItem[],
 ): EnrichedKeyword[] {
   const rows: EnrichedKeyword[] = [];
-  const seen = new Set<string>();
+  const indexByKeyword = new Map<string, number>();
 
   for (const item of items) {
     const keyword = item.keyword;
     if (!keyword) continue;
 
     const normalized = normalizeKeyword(keyword);
-    if (seen.has(normalized)) continue;
-    seen.add(normalized);
+    if (!normalized) continue;
 
-    rows.push({
+    const mapped: EnrichedKeyword = {
       keyword: normalized,
-      searchVolume: item.search_volume ?? null,
+      searchVolume: finiteOrNull(item.search_volume),
       trend: (item.monthly_searches ?? []).map((entry) => ({
         year: entry.year ?? 0,
         month: entry.month ?? 0,
-        searchVolume: entry.search_volume ?? 0,
+        searchVolume: finiteOrNull(entry.search_volume) ?? 0,
       })),
-      cpc: item.cpc ?? null,
+      cpc: finiteOrNull(item.cpc),
       competition:
-        item.competition_index != null ? item.competition_index / 100 : null,
+        typeof item.competition_index === "number" &&
+        Number.isFinite(item.competition_index)
+          ? item.competition_index / 100
+          : null,
       keywordDifficulty: null,
       intent: "unknown",
-    });
+    };
+    const existingIndex = indexByKeyword.get(normalized);
+    if (existingIndex == null) {
+      indexByKeyword.set(normalized, rows.length);
+      rows.push(mapped);
+      continue;
+    }
+    const existing = rows[existingIndex];
+    if (existing) rows[existingIndex] = mergeEnrichedKeyword(existing, mapped);
   }
 
   return rows;

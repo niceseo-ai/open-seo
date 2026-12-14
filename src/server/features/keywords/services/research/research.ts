@@ -1,3 +1,4 @@
+import { waitUntil } from "cloudflare:workers";
 import { AppError } from "@/server/lib/errors";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import type { CreditFeature } from "@/shared/billing-credit-features";
@@ -12,7 +13,11 @@ import type { KeywordResearchRow } from "@/types/keywords";
 import type { ResolvedResearchKeywordsInput } from "@/types/schemas/keywords";
 import { z } from "zod";
 import { getKeywordDataProvider } from "@/shared/keyword-locations";
-import { type EnrichedKeyword, normalizeKeyword } from "./helpers";
+import {
+  mergeEnrichedKeyword,
+  type EnrichedKeyword,
+  normalizeKeyword,
+} from "./helpers";
 import {
   fetchGoogleAdsResearchRows,
   fetchResearchRowsBySource,
@@ -121,7 +126,7 @@ async function fetchAutoRows(
   const attempts: SourceAttempt[] = [];
   let lastSource: KeywordSource = "related";
   const accumulatedRows: EnrichedKeyword[] = [];
-  const seenKeywords = new Set<string>();
+  const indexByKeyword = new Map<string, number>();
 
   for (const source of AUTO_KEYWORD_SOURCES) {
     const rows = await fetchRowsFromSource(
@@ -132,9 +137,16 @@ async function fetchAutoRows(
       creditFeature,
     );
     for (const row of rows) {
+      const existingIndex = indexByKeyword.get(row.keyword);
+      if (existingIndex != null) {
+        const existing = accumulatedRows[existingIndex];
+        if (existing) {
+          accumulatedRows[existingIndex] = mergeEnrichedKeyword(existing, row);
+        }
+        continue;
+      }
       if (accumulatedRows.length >= input.resultLimit) break;
-      if (seenKeywords.has(row.keyword)) continue;
-      seenKeywords.add(row.keyword);
+      indexByKeyword.set(row.keyword, accumulatedRows.length);
       accumulatedRows.push(row);
     }
 
@@ -265,24 +277,28 @@ function persistRows(
   input: ResolvedResearchKeywordsInput,
   rows: EnrichedKeyword[],
 ) {
-  void Promise.all(
-    rows.map((row) =>
-      KeywordResearchRepository.upsertKeywordMetric({
-        projectId: input.projectId,
-        keyword: row.keyword,
-        locationCode: input.locationCode,
-        languageCode: input.languageCode,
-        searchVolume: row.searchVolume,
-        cpc: row.cpc,
-        competition: row.competition,
-        keywordDifficulty: row.keywordDifficulty,
-        intent: row.intent,
-        monthlySearchesJson: JSON.stringify(row.trend),
-      }),
-    ),
-  ).catch((error) => {
-    console.error("keywords.research.persist-metrics failed:", error);
-  });
+  // waitUntil, not void: workerd cancels unregistered pending I/O once the
+  // response is sent, so a fire-and-forget upsert never lands the metrics.
+  waitUntil(
+    Promise.all(
+      rows.map((row) =>
+        KeywordResearchRepository.upsertKeywordMetric({
+          projectId: input.projectId,
+          keyword: row.keyword,
+          locationCode: input.locationCode,
+          languageCode: input.languageCode,
+          searchVolume: row.searchVolume,
+          cpc: row.cpc,
+          competition: row.competition,
+          keywordDifficulty: row.keywordDifficulty,
+          intent: row.intent,
+          monthlySearchesJson: JSON.stringify(row.trend),
+        }),
+      ),
+    ).catch((error) => {
+      console.error("keywords.research.persist-metrics failed:", error);
+    }),
+  );
 }
 
 export async function research(
