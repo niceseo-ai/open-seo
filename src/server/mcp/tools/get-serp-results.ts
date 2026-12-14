@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { createDataforseoClient } from "@/server/lib/dataforseo";
+import { mcpClientErrorMessage } from "@/server/mcp/client-error";
 import { mcpResponse } from "@/server/mcp/formatters";
 import { buildProjectMeta } from "@/server/mcp/context";
 import { optionalMetaOutputSchema } from "@/server/mcp/output-schemas";
@@ -115,7 +116,7 @@ export const getSerpResultsTool = {
           return {
             keyword: q.keyword,
             ok: false as const,
-            error: error instanceof Error ? error.message : String(error),
+            error: mcpClientErrorMessage(error, "SERP request failed."),
           };
         }
       }),

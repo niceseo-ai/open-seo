@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { KeywordResearchService } from "@/server/features/keywords/services/KeywordResearchService";
+import { mcpClientErrorMessage } from "@/server/mcp/client-error";
 import { mcpResponse } from "@/server/mcp/formatters";
 import { buildProjectMeta } from "@/server/mcp/context";
 import {
@@ -136,7 +137,7 @@ export const researchKeywordsTool = {
           return {
             seed: item.seed,
             ok: false as const,
-            error: error instanceof Error ? error.message : String(error),
+            error: mcpClientErrorMessage(error, "Keyword research failed."),
           };
         }
       }),

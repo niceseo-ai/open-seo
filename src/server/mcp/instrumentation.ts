@@ -1,10 +1,11 @@
 import { waitUntil } from "cloudflare:workers";
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import type { z } from "zod";
+import { ZodError, type z } from "zod";
 import { asAppError } from "@/server/lib/errors";
 import { recordExternalMcpToolCall } from "@/server/features/activation/mcpActivation";
 import { captureServerError, captureServerEvent } from "@/server/lib/posthog";
 import { shouldCaptureAppErrorCode } from "@/shared/error-codes";
+import { mcpClientErrorMessage } from "@/server/mcp/client-error";
 import { type ToolContext } from "@/server/mcp/context";
 import { incrementSelfHostMcpToolCallCount } from "@/server/lib/self-host-telemetry";
 
@@ -174,22 +175,36 @@ export function instrumentMcpToolHandler<TArgs>(
       }
       return result;
     } catch (error) {
-      const appError = asAppError(error);
-      captureMcpToolCall(toolName, context, {
-        success: false,
-        errorCode: appError?.code ?? "INTERNAL_ERROR",
-        durationMs: Math.round(performance.now() - startedAt),
-      });
-      if (shouldCaptureAppErrorCode(appError?.code)) {
-        console.error(`mcp.tool error (${toolName}):`, error);
-        waitUntil(
-          captureServerError(error, {
-            errorCode: appError?.code ?? "INTERNAL_ERROR",
-            tool: toolName,
-          }),
-        );
-      }
-      throw error;
+      throw publicToolError(toolName, context, startedAt, error);
     }
   };
+}
+
+function publicToolError(
+  toolName: string,
+  context: ToolContext,
+  startedAt: number,
+  error: unknown,
+): never {
+  const appError = asAppError(error);
+  captureMcpToolCall(toolName, context, {
+    success: false,
+    errorCode: appError?.code ?? "INTERNAL_ERROR",
+    durationMs: Math.round(performance.now() - startedAt),
+  });
+  if (shouldCaptureAppErrorCode(appError?.code)) {
+    console.error(`mcp.tool error (${toolName}):`, error);
+    waitUntil(
+      captureServerError(error, {
+        errorCode: appError?.code ?? "INTERNAL_ERROR",
+        tool: toolName,
+      }),
+    );
+  }
+  // The MCP client only receives error.message. Keep the original on `cause`
+  // for server logs; Zod issues stay specific.
+  if (error instanceof ZodError) throw error;
+  throw new Error(mcpClientErrorMessage(error, "INTERNAL_ERROR"), {
+    cause: error,
+  });
 }

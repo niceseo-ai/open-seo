@@ -292,4 +292,85 @@ describe("search console MCP tools", () => {
     });
     expect(mocks.GscService.inspectUrls).not.toHaveBeenCalled();
   });
+
+  it("rejects impossible dates and huge offsets before calling Search Console", async () => {
+    const { getSearchConsolePerformanceTool } = searchConsoleTools;
+    mocks.GscService.getPerformance.mockReset();
+    mocks.GscService.getPerformance.mockResolvedValue({
+      siteUrl: "https://example.com/",
+      connectedBy: "alice@example.com",
+      request: {
+        dimensions: ["query"],
+        startDate: "2026-02-01",
+        endDate: "2026-02-28",
+        rowLimit: 1000,
+        startRow: 0,
+      },
+      rows: [],
+    });
+
+    const badDate = await getSearchConsolePerformanceTool.handler(
+      {
+        projectId: "project_1",
+        startDate: "2026-02-31",
+        endDate: "2026-03-01",
+      },
+      toolContext,
+    );
+    const hugeOffset = await getSearchConsolePerformanceTool.handler(
+      { projectId: "project_1", startRow: 1e20 },
+      toolContext,
+    );
+    const zeroOffset = await getSearchConsolePerformanceTool.handler(
+      {
+        projectId: "project_1",
+        startDate: "2026-02-01",
+        endDate: "2026-02-28",
+        startRow: 0,
+      },
+      toolContext,
+    );
+
+    expect(badDate.structuredContent).toMatchObject({
+      reason: "invalid_request",
+    });
+    expect(hugeOffset.structuredContent).toMatchObject({
+      reason: "invalid_request",
+    });
+    expect(JSON.stringify(hugeOffset)).not.toContain("1e+20");
+    expect(mocks.GscService.getPerformance).toHaveBeenCalledTimes(1);
+    expect(mocks.GscService.getPerformance).toHaveBeenCalledWith(
+      expect.objectContaining({ startRow: 0 }),
+    );
+    expect(zeroOffset.structuredContent).toMatchObject({ ok: true });
+  });
+
+  it("does not return the raw Search Console body or a database error", async () => {
+    const { getSearchConsolePerformanceTool } = searchConsoleTools;
+    mocks.GscService.getPerformance.mockRejectedValueOnce(
+      new GscApiError(
+        500,
+        "Search Console API error (500): <html> token=synthetic Bearer abc",
+        "<html> token=synthetic",
+      ),
+    );
+    const apiFailure = await getSearchConsolePerformanceTool.handler(
+      { projectId: "project_1" },
+      toolContext,
+    );
+    expect(JSON.stringify(apiFailure)).not.toContain("synthetic");
+    expect(JSON.stringify(apiFailure)).not.toContain("<html>");
+    expect(apiFailure.structuredContent).toMatchObject({ reason: "api_error" });
+
+    mocks.GscService.getPerformance.mockRejectedValueOnce(
+      new Error('relation "users" password=synthetic'),
+    );
+    const dbFailure = await getSearchConsolePerformanceTool.handler(
+      { projectId: "project_1" },
+      toolContext,
+    );
+    expect(JSON.stringify(dbFailure)).not.toContain("synthetic");
+    expect(JSON.stringify(dbFailure)).not.toContain("relation");
+    expect(dbFailure.structuredContent).toMatchObject({ reason: "api_error" });
+  });
 });

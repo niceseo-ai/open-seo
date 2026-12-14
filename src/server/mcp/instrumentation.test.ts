@@ -86,15 +86,37 @@ describe("instrumentMcpToolHandler", () => {
     });
   });
 
-  it("reports and rethrows a reportable handler error", async () => {
-    const boom = new Error("upstream exploded");
+  it("reports a handler error without returning the raw message", async () => {
+    const boom = new Error(
+      "relation secrets password=synthetic https://db.internal",
+    );
     const wrapped = instrumentMcpToolHandler("demo", outputSchema, async () => {
       throw boom;
     });
 
-    await expect(wrapped({}, toolContext)).rejects.toThrow("upstream exploded");
+    await expect(wrapped({}, toolContext)).rejects.toThrow(/^INTERNAL_ERROR$/);
     expect(mocks.captureServerError).toHaveBeenCalledTimes(1);
     expect(mocks.captureServerError.mock.calls[0][0]).toBe(boom);
+  });
+
+  it("keeps a short AppError explanation and strips an unsafe one", async () => {
+    const safe = instrumentMcpToolHandler("demo", outputSchema, async () => {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        "target needs at least one of cid, placeId, or name.",
+      );
+    });
+    await expect(safe({}, toolContext)).rejects.toThrow(
+      "target needs at least one of cid, placeId, or name.",
+    );
+
+    const unsafe = instrumentMcpToolHandler("demo", outputSchema, async () => {
+      throw new AppError(
+        "INTERNAL_ERROR",
+        "postgres syntax error select token=synthetic",
+      );
+    });
+    await expect(unsafe({}, toolContext)).rejects.toThrow(/^INTERNAL_ERROR$/);
   });
 
   it("rethrows expected errors without reporting them", async () => {

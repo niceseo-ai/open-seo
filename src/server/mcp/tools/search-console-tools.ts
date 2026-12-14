@@ -5,7 +5,12 @@ import { mcpResponse } from "@/server/mcp/formatters";
 import { optionalMetaOutputSchema } from "@/server/mcp/output-schemas";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
 import { formatMcpTable, type McpTableColumn } from "@/server/mcp/table";
-import { projectIdSchema } from "@/server/mcp/schemas";
+import {
+  isBoundedInt,
+  isIsoCalendarDate,
+  isoCalendarDateSchema,
+  projectIdSchema,
+} from "@/server/mcp/schemas";
 import { buildDashboardUrl } from "@/server/mcp/urls";
 import { hasSelfHostedGoogleOAuthConfig } from "@/server/features/google/oauth-config";
 import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
@@ -100,6 +105,9 @@ function invalidRequest(
   });
 }
 
+// One thousand rows per page. A million is 1,000 pages, past any real query.
+const GSC_MAX_START_ROW = 1_000_000;
+
 function describeGscError(error: unknown): string {
   if (error instanceof GscNotConnectedError) {
     return "Search Console is not connected for this project.";
@@ -108,9 +116,21 @@ function describeGscError(error: unknown): string {
     return "The Search Console connection has expired or was revoked. Reconnect it to continue.";
   }
   if (error instanceof GscApiError) {
-    return error.message;
+    if (error.status === 401 || error.status === 403) {
+      return "Search Console denied access to this property (no verified permission, or the connection was revoked).";
+    }
+    if (error.status === 429) {
+      return "Search Console rate limit reached. Retry shortly.";
+    }
+    if (error.status === 404) {
+      return "Search Console property not found. It may have been removed in Search Console.";
+    }
+    if (error.status === 0) {
+      return "Search Console did not respond in time. Retry shortly.";
+    }
+    return "Search Console reporting is temporarily unavailable.";
   }
-  return error instanceof Error ? error.message : String(error);
+  return "Search Console request failed.";
 }
 
 // ---------------------------------------------------------------------------
@@ -139,14 +159,10 @@ const perfInputSchema = {
     .describe(
       "Convenience window (default last_28_days). End is set ~3 days back for GSC data lag. Ignored if startDate+endDate are given. Max lookback is 16 months.",
     ),
-  startDate: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
+  startDate: isoCalendarDateSchema
     .optional()
     .describe("Explicit start (YYYY-MM-DD, Pacific Time). Use with endDate."),
-  endDate: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
+  endDate: isoCalendarDateSchema
     .optional()
     .describe("Explicit end (YYYY-MM-DD, Pacific Time). Use with startDate."),
   filters: z
@@ -165,7 +181,13 @@ const perfInputSchema = {
     .describe(
       "Rows per call (default 1000, max 1000). GSC sorts by clicks desc and can't filter by position — filter 'striking distance' positions client-side, and paginate with startRow when hasMore is true.",
     ),
-  startRow: z.number().int().min(0).optional().describe("Pagination offset."),
+  startRow: z
+    .number()
+    .int()
+    .min(0)
+    .max(GSC_MAX_START_ROW)
+    .optional()
+    .describe("Pagination offset (0 to 1000000)."),
   type: z
     .enum(GSC_SEARCH_TYPES)
     .optional()
@@ -250,6 +272,27 @@ export const getSearchConsolePerformanceTool = {
         "Provide both startDate and endDate, or neither (use dateRange instead).",
       );
     }
+    if (
+      (args.startDate !== undefined && !isIsoCalendarDate(args.startDate)) ||
+      (args.endDate !== undefined && !isIsoCalendarDate(args.endDate)) ||
+      (args.startDate !== undefined &&
+        args.endDate !== undefined &&
+        args.startDate > args.endDate)
+    ) {
+      return invalidRequest(
+        meta,
+        "startDate and endDate must be real YYYY-MM-DD dates, with startDate on or before endDate.",
+      );
+    }
+    if (
+      args.startRow !== undefined &&
+      !isBoundedInt(args.startRow, 0, GSC_MAX_START_ROW)
+    ) {
+      return invalidRequest(
+        meta,
+        `startRow must be an integer from 0 to ${GSC_MAX_START_ROW}.`,
+      );
+    }
 
     try {
       const result = await GscService.getPerformance(
@@ -287,6 +330,7 @@ export const getSearchConsolePerformanceTool = {
         },
       });
     } catch (error) {
+      console.error("mcp.search_console:", error);
       const isNotConnected = error instanceof GscNotConnectedError;
       return mcpResponse({
         text: `${describeGscError(error)}${isNotConnected ? ` Connect it here: ${connectUrl}` : ` (reconnect at ${connectUrl})`}`,
@@ -395,6 +439,7 @@ export const inspectUrlsTool = {
         structuredContent: { ok: true, siteUrl, results },
       });
     } catch (error) {
+      console.error("mcp.search_console:", error);
       const isNotConnected = error instanceof GscNotConnectedError;
       return mcpResponse({
         text: `${describeGscError(error)}${isNotConnected ? ` Connect it here: ${connectUrl}` : ` (reconnect at ${connectUrl})`}`,
