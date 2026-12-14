@@ -1,5 +1,5 @@
 /**
- * Bare hostname used to find a project and to identity a proposal.
+ * Bare hostname used to find a project and to identify a proposal.
  *
  * The host is whatever the URL actually opens. A port, a trailing dot, a
  * query, or a username must not resolve a different project: cutting at the
