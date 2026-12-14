@@ -18,20 +18,33 @@ import { buildProjectMeta } from "@/server/mcp/context";
 import { mcpResponse } from "@/server/mcp/formatters";
 import { looseObjectOutputSchema } from "@/server/mcp/output-schemas";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
-import { projectIdSchema } from "@/server/mcp/schemas";
+import {
+  isBoundedInt,
+  isIsoCalendarDate,
+  isoCalendarDateSchema,
+  projectIdSchema,
+} from "@/server/mcp/schemas";
 import { buildDashboardUrl } from "@/server/mcp/urls";
 
-const dateSchema = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/)
-  .describe("Inclusive YYYY-MM-DD date. Provide both startDate and endDate.");
+const GA4_MAX_OFFSET = 1_000_000;
+const GA4_MAX_REPORT_LIMIT = 1_000;
+
+const dateSchema = isoCalendarDateSchema.describe(
+  "Inclusive YYYY-MM-DD date. Provide both startDate and endDate.",
+);
 
 const commonAnalyticsInputSchema = {
   projectId: projectIdSchema,
   startDate: dateSchema.optional(),
   endDate: dateSchema.optional(),
-  limit: z.number().int().min(1).max(1_000).optional().default(100),
-  offset: z.number().int().min(0).optional().default(0),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(GA4_MAX_REPORT_LIMIT)
+    .optional()
+    .default(100),
+  offset: z.number().int().min(0).max(GA4_MAX_OFFSET).optional().default(0),
 } as const;
 
 const errorDetailSchema = z
@@ -230,11 +243,65 @@ function reportText(
   return `${label}: ${result.rowCount} of ${result.totalRowCount} rows for ${range.startDate} through ${range.endDate}.${comparison}${diagnostics}${result.reportMetadata.hasLimitedData ? " Google marked this report as limited; inspect reportMetadata." : ""}`;
 }
 
+function analyticsGuardMessage(
+  args: {
+    offset?: number;
+    limit?: number;
+    startDate?: string;
+    endDate?: string;
+  },
+  limitMax: number,
+): string | null {
+  if (
+    args.offset !== undefined &&
+    !isBoundedInt(args.offset, 0, GA4_MAX_OFFSET)
+  ) {
+    return `offset must be an integer from 0 to ${GA4_MAX_OFFSET}.`;
+  }
+  if (args.limit !== undefined && !isBoundedInt(args.limit, 1, limitMax)) {
+    return `limit must be an integer from 1 to ${limitMax}.`;
+  }
+  const start = args.startDate;
+  const end = args.endDate;
+  if ((start === undefined) !== (end === undefined)) {
+    return "Provide both startDate and endDate, or neither.";
+  }
+  if (
+    (start !== undefined && !isIsoCalendarDate(start)) ||
+    (end !== undefined && !isIsoCalendarDate(end)) ||
+    (start !== undefined && end !== undefined && start > end)
+  ) {
+    return "Dates must be valid YYYY-MM-DD values with startDate on or before endDate.";
+  }
+  return null;
+}
+
+function rejectAnalyticsArgs(
+  args: ProjectArgs & {
+    offset?: number;
+    limit?: number;
+    startDate?: string;
+    endDate?: string;
+  },
+  context: ProjectContext,
+  limitMax: number,
+): CallToolResult | null {
+  const message = analyticsGuardMessage(args, limitMax);
+  if (!message) return null;
+  return errorResponse(
+    args,
+    context,
+    new Ga4ReportError("validation_error", message),
+  );
+}
+
 function createAnalyticsReportHandler<TArgs extends ProjectArgs>(
   label: string,
   toInput: (args: TArgs) => Ga4ReportInput,
 ) {
   return withMcpProjectAuth(async (args: TArgs, context) => {
+    const rejected = rejectAnalyticsArgs(args, context, GA4_MAX_REPORT_LIMIT);
+    if (rejected) return rejected;
     try {
       const result = await Ga4ReportingService.runReport(toInput(args));
       return mcpResponse({
@@ -368,6 +435,8 @@ export const getSearchOpportunitiesTool = {
     },
   },
   handler: withMcpProjectAuth(async (args: OpportunityArgs, context) => {
+    const rejected = rejectAnalyticsArgs(args, context, 100);
+    if (rejected) return rejected;
     try {
       const result = await SearchOpportunityService.getOpportunities(args);
       return mcpResponse({
@@ -404,6 +473,8 @@ export const getGoogleAnalyticsOrganicOverviewTool = {
     },
   },
   handler: withMcpProjectAuth(async (args: OverviewArgs, context) => {
+    const rejected = rejectAnalyticsArgs(args, context, GA4_MAX_REPORT_LIMIT);
+    if (rejected) return rejected;
     try {
       const result = await Ga4OrganicOverviewService.getOrganicOverview(args);
       return mcpResponse({

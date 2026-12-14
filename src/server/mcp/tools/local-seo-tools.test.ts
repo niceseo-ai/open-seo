@@ -1,6 +1,7 @@
 /* eslint-disable max-lines */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "@/server/lib/errors";
+import { instrumentMcpToolHandler } from "@/server/mcp/instrumentation";
 import {
   getBusinessProfileTool,
   getBusinessReviewsTool,
@@ -18,7 +19,25 @@ const mocks = vi.hoisted(() => ({
   setCached: vi.fn(),
 }));
 
-vi.mock("cloudflare:workers", () => ({ env: {} }));
+vi.mock("cloudflare:workers", () => ({
+  env: {},
+  waitUntil: (promise: Promise<unknown>) => {
+    void promise;
+  },
+}));
+
+vi.mock("@/server/lib/posthog", () => ({
+  captureServerError: vi.fn(),
+  captureServerEvent: vi.fn(),
+}));
+
+vi.mock("@/server/features/activation/mcpActivation", () => ({
+  recordExternalMcpToolCall: vi.fn(),
+}));
+
+vi.mock("@/server/lib/self-host-telemetry", () => ({
+  incrementSelfHostMcpToolCallCount: vi.fn(),
+}));
 
 vi.mock("@/server/lib/dataforseo", () => ({
   createDataforseoClient: mocks.createDataforseoClient,
@@ -206,6 +225,26 @@ describe("get_business_profile", () => {
   });
 });
 
+async function clientReviewFailure(error: unknown): Promise<string> {
+  const reviewsTaskPost = vi.fn().mockResolvedValue("task-1");
+  mocks.createDataforseoClient.mockReturnValue({
+    business: { reviewsTaskPost },
+  });
+  mocks.fetchBusinessDataTaskResult.mockRejectedValue(error);
+  const wrapped = instrumentMcpToolHandler(
+    "get_business_reviews",
+    undefined,
+    getBusinessReviewsTool.handler,
+  );
+  try {
+    await wrapped({ projectId: "project_1", cid: "123" }, toolContext);
+  } catch (caught) {
+    if (caught instanceof Error) return caught.message;
+    throw caught;
+  }
+  throw new Error("expected review collection to fail");
+}
+
 describe("get_business_reviews", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -259,8 +298,82 @@ describe("get_business_reviews", () => {
     );
     await expect(failing).rejects.toMatchObject({
       code: "UPSTREAM_UNAVAILABLE",
+      details: { resumableTaskId: "google:task-1" },
     });
-    await expect(failing).rejects.toThrow('taskId "google:task-1"');
+    await expect(failing).rejects.toThrow(/^DataForSEO HTTP 502$/);
+  });
+
+  it("shows the paid task id to the client when a long AppError would hide it", async () => {
+    const upstream =
+      "DataForSEO HTTP 502 https://api.dataforseo.com/v3/business_data/task_get token=synthetic";
+    const message = await clientReviewFailure(
+      new AppError("UPSTREAM_UNAVAILABLE", upstream),
+    );
+    expect(message).toBe(
+      'UPSTREAM_UNAVAILABLE The queued task is still collectable — call again with taskId "google:task-1" at no extra cost.',
+    );
+    expect(message).not.toContain("synthetic");
+    expect(message).not.toContain("https://");
+    expect(message).not.toContain("dataforseo.com");
+  });
+
+  it("shows the paid task id to the client when collection throws a plain Error", async () => {
+    const message = await clientReviewFailure(
+      new Error(
+        "connect ECONNRESET https://api.dataforseo.com token=synthetic",
+      ),
+    );
+    expect(message).toBe(
+      'INTERNAL_ERROR The queued task is still collectable — call again with taskId "google:task-1" at no extra cost.',
+    );
+    expect(message).not.toContain("synthetic");
+    expect(message).not.toContain("https://");
+    expect(message).not.toContain("ECONNRESET");
+  });
+
+  it("keeps the original message and cause on the server error while the client stays redacted", async () => {
+    const raw = "connect ECONNRESET https://api.dataforseo.com token=synthetic";
+    const cause = new Error(raw);
+    const reviewsTaskPost = vi.fn().mockResolvedValue("task-1");
+    mocks.createDataforseoClient.mockReturnValue({
+      business: { reviewsTaskPost },
+    });
+    mocks.fetchBusinessDataTaskResult.mockRejectedValue(cause);
+
+    const serverFailure = getBusinessReviewsTool.handler(
+      { projectId: "project_1", cid: "123" },
+      toolContext,
+    );
+    await expect(serverFailure).rejects.toBeInstanceOf(AppError);
+    await expect(serverFailure).rejects.toMatchObject({
+      code: "INTERNAL_ERROR",
+      message: raw,
+      cause,
+      details: { resumableTaskId: "google:task-1" },
+    });
+
+    const wrapped = instrumentMcpToolHandler(
+      "get_business_reviews",
+      undefined,
+      getBusinessReviewsTool.handler,
+    );
+    const clientFailure = wrapped(
+      { projectId: "project_1", cid: "123" },
+      toolContext,
+    );
+    await expect(clientFailure).rejects.toThrow(
+      'INTERNAL_ERROR The queued task is still collectable — call again with taskId "google:task-1" at no extra cost.',
+    );
+    const clientError = await clientFailure.catch((error: unknown) => error);
+    expect(clientError).toMatchObject({
+      cause: { message: raw, cause, code: "INTERNAL_ERROR" },
+    });
+    if (!(clientError instanceof Error)) {
+      throw new Error("expected the instrumented client error");
+    }
+    expect(clientError.message).not.toContain("synthetic");
+    expect(clientError.message).not.toContain("https://");
+    expect(clientError.message).not.toContain("ECONNRESET");
   });
 
   it("resumes from a taskId without posting a new task", async () => {

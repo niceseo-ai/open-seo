@@ -15,7 +15,7 @@ import {
   optionalMetaOutputSchema,
 } from "@/server/mcp/output-schemas";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
-import { projectIdSchema } from "@/server/mcp/schemas";
+import { isBoundedInt, projectIdSchema } from "@/server/mcp/schemas";
 
 const auditIdSchema = z
   .string()
@@ -39,6 +39,16 @@ async function resolveAudit(projectId: string, auditId?: string) {
 
 function auditPath(projectId: string, auditId: string) {
   return `/p/${projectId}/audit?auditId=${auditId}`;
+}
+
+function parseIssueDetails(raw: string | null): unknown {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 // ─── run_site_audit ──────────────────────────────────────────────────────────
@@ -287,9 +297,7 @@ export const getAuditIssuesTool = {
         issueType: row.issueType,
         title: descriptor?.title ?? row.issueType,
         url: row.pageUrl,
-        details: row.detailsJson
-          ? (JSON.parse(row.detailsJson) as unknown)
-          : null,
+        details: parseIssueDetails(row.detailsJson),
         howToFix: descriptor?.howToFix ?? null,
       };
     });
@@ -335,8 +343,10 @@ const pagesInputSchema = {
   statusCode: z
     .number()
     .int()
+    .min(0)
+    .max(599)
     .optional()
-    .describe("Filter by exact HTTP status code."),
+    .describe("Filter by exact HTTP status code (0-599)."),
   urlContains: z
     .string()
     .optional()
@@ -373,6 +383,15 @@ export const getAuditPagesTool = {
     },
   },
   handler: withMcpProjectAuth(async (args: PagesArgs, context) => {
+    if (
+      args.statusCode !== undefined &&
+      !isBoundedInt(args.statusCode, 0, 599)
+    ) {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        "statusCode must be an integer from 0 to 599.",
+      );
+    }
     const audit = await resolveAudit(args.projectId, args.auditId);
     const allPages = await AuditRepository.getPagesForAudit(audit.id);
 

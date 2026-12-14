@@ -359,3 +359,47 @@ describe("Google Analytics MCP tools", () => {
     }
   });
 });
+
+describe("Google Analytics input bounds", () => {
+  beforeEach(() => {
+    mocks.runReport.mockResolvedValue(reportResult);
+    mocks.getProjectForOrganization.mockResolvedValue({ id: "project_1" });
+  });
+
+  it("rejects a huge offset and an impossible date before calling Analytics", async () => {
+    const { getGoogleAnalyticsOrganicLandingPagesTool } = tools;
+    expect(
+      getGoogleAnalyticsOrganicLandingPagesTool.config.inputSchema.safeParse({
+        projectId: "project_1",
+        offset: 1e20,
+      }).success,
+    ).toBe(false);
+    expect(
+      getGoogleAnalyticsOrganicLandingPagesTool.config.inputSchema.safeParse({
+        projectId: "project_1",
+        offset: 0,
+        startDate: "2026-02-31",
+        endDate: "2026-03-01",
+      }).success,
+    ).toBe(false);
+    expect(
+      getGoogleAnalyticsOrganicLandingPagesTool.config.inputSchema.safeParse({
+        projectId: "project_1",
+        offset: 0,
+        limit: 10,
+      }).success,
+    ).toBe(true);
+
+    mocks.runReport.mockClear();
+    const result = await getGoogleAnalyticsOrganicLandingPagesTool.handler(
+      { projectId: "project_1", offset: 1e20, limit: 10 },
+      toolContext,
+    );
+    expect(mocks.runReport).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      status: "error",
+      error: { code: "validation_error" },
+    });
+    expect(JSON.stringify(result)).not.toContain("1e+20");
+  });
+});

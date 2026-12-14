@@ -1,3 +1,13 @@
+import {
+  AgencyFeedError,
+  type AgencyFetch,
+  fetchAgencyJsonDocument,
+} from "@/server/mcp/tools/externalAgencyMetrics";
+
+function finiteCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 export function normalizeOpsDomain(input: string): string {
   return input
     .trim()
@@ -21,13 +31,34 @@ export type AgencyPixelSlice = {
 /** Non-empty string entries only — the hermes export drops empty keys too. */
 function cleanStringList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((k): k is string => typeof k === "string" && k.length > 0);
+  return value.filter(
+    (k): k is string => typeof k === "string" && k.length > 0,
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringField(
+  record: Record<string, unknown> | null,
+  key: string,
+): string | null {
+  const value = record?.[key];
+  return typeof value === "string" ? value : null;
+}
+
+function domainText(record: Record<string, unknown>): string {
+  const domain = record.domain;
+  if (typeof domain === "string") return domain;
+  const host = record.host;
+  return typeof host === "string" ? host : "";
 }
 
 function cleanFixPaths(value: unknown): Record<string, string[]> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  if (!isRecord(value)) return {};
   const out: Record<string, string[]> = {};
-  for (const [path, keys] of Object.entries(value as Record<string, unknown>)) {
+  for (const [path, keys] of Object.entries(value)) {
     if (!path) continue;
     const clean = cleanStringList(keys);
     if (clean.length) out[path] = clean;
@@ -50,60 +81,40 @@ export function pickPixelFromAgencyMetrics(
     served_fix_paths: {},
     found: false,
   };
-  if (!payload || typeof payload !== "object") return empty;
-  const clients = (payload as { clients?: unknown }).clients;
+  if (!isRecord(payload)) return empty;
+  const clients = payload.clients;
   if (!Array.isArray(clients)) return empty;
   for (const row of clients) {
-    if (!row || typeof row !== "object") continue;
-    const r = row as Record<string, unknown>;
-    const host = normalizeOpsDomain(String(r.domain ?? r.host ?? ""));
+    if (!isRecord(row)) continue;
+    const host = normalizeOpsDomain(domainText(row));
     if (!host || host !== want) continue;
-    const pixel =
-      r.pixel && typeof r.pixel === "object"
-        ? (r.pixel as Record<string, unknown>)
-        : null;
+    const pixel = isRecord(row.pixel) ? row.pixel : null;
     const status =
-      (pixel && typeof pixel.status === "string" ? pixel.status : null) ??
-      (typeof r.niceseo_pixel_status === "string"
-        ? r.niceseo_pixel_status
-        : null) ??
-      (typeof r.pixel_status === "string" ? r.pixel_status : null);
-    let events: number | null = null;
-    if (pixel && typeof pixel.events_7d === "number") {
-      events = pixel.events_7d;
-    } else if (typeof r.events_7d === "number") {
-      events = r.events_7d;
-    }
-    const asOf =
-      (pixel && typeof pixel.as_of === "string" ? pixel.as_of : null) ??
-      (typeof r.as_of === "string" ? r.as_of : null);
+      stringField(pixel, "status") ??
+      stringField(row, "niceseo_pixel_status") ??
+      stringField(row, "pixel_status");
+    // `0` is a real count. NaN and Infinity are not, and they break JSON later.
+    const events =
+      pixel && typeof pixel.events_7d === "number"
+        ? finiteCount(pixel.events_7d)
+        : finiteCount(row.events_7d);
+    const asOf = stringField(pixel, "as_of") ?? stringField(row, "as_of");
     const servedFixKeysRaw =
       (pixel && Array.isArray(pixel.served_fix_keys)
         ? pixel.served_fix_keys
         : null) ??
-      (Array.isArray(r.served_fix_keys) ? r.served_fix_keys : null);
+      (Array.isArray(row.served_fix_keys) ? row.served_fix_keys : null);
     const servedFixKeys = cleanStringList(servedFixKeysRaw);
-    const servedFixPathsRaw =
-      (pixel &&
-      pixel.served_fix_paths &&
-      typeof pixel.served_fix_paths === "object" &&
-      !Array.isArray(pixel.served_fix_paths)
+    const servedFixPaths = cleanFixPaths(
+      isRecord(pixel?.served_fix_paths)
         ? pixel.served_fix_paths
-        : null) ??
-      (r.served_fix_paths &&
-      typeof r.served_fix_paths === "object" &&
-      !Array.isArray(r.served_fix_paths)
-        ? (r.served_fix_paths as Record<string, unknown>)
-        : null);
-    const servedFixPaths = cleanFixPaths(servedFixPathsRaw);
+        : row.served_fix_paths,
+    );
     return {
       status,
       events_7d: events,
       as_of: asOf,
-      niceseo_pixel_status:
-        typeof r.niceseo_pixel_status === "string"
-          ? r.niceseo_pixel_status
-          : null,
+      niceseo_pixel_status: stringField(row, "niceseo_pixel_status"),
       served_fix_keys: servedFixKeys,
       served_fix_paths: servedFixPaths,
       found: true,
@@ -117,7 +128,7 @@ export async function fetchAgencyPixelStatus(
   options?: {
     metricsUrl?: string;
     token?: string;
-    fetchImpl?: typeof fetch;
+    fetchImpl?: AgencyFetch;
   },
 ): Promise<{
   configured: boolean;
@@ -143,55 +154,38 @@ export async function fetchAgencyPixelStatus(
     };
   }
 
-  const url = new URL(metricsUrl);
-  // The agency board rejects any request carrying ?t= or ?token= (since 2026-09-29); the token goes in the header only.
-  url.searchParams.delete("t");
-  url.searchParams.delete("token");
-  const fetchImpl = options?.fetchImpl ?? fetch;
+  const emptyPixel = {
+    status: null,
+    events_7d: null,
+    as_of: null,
+    niceseo_pixel_status: null,
+    served_fix_keys: [],
+    served_fix_paths: {},
+    found: false,
+  };
   try {
-    const res = await fetchImpl(url.toString(), {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-        // Cloudflare WAF 1010 rejects empty/missing UA from some runtimes.
-        "User-Agent": "OpenSEO-SAM/1.0 (+niceseo-ops-status)",
-      },
+    const payload = await fetchAgencyJsonDocument(metricsUrl, token, {
+      fetchImpl: options?.fetchImpl,
+      userAgent: "OpenSEO-SAM/1.0 (+niceseo-ops-status)",
     });
-    if (!res.ok) {
-      return {
-        configured: true,
-        error: `agency-metrics HTTP ${res.status}`,
-        pixel: {
-          status: null,
-          events_7d: null,
-          as_of: null,
-          niceseo_pixel_status: null,
-          served_fix_keys: [],
-          served_fix_paths: {},
-          found: false,
-        },
-      };
-    }
-    const payload: unknown = await res.json();
     return {
       configured: true,
       error: null,
       pixel: pickPixelFromAgencyMetrics(payload, domain),
     };
-  } catch (err) {
+  } catch (error) {
+    const reason =
+      error instanceof AgencyFeedError ? error.reason : "unreadable";
+    const message =
+      reason === "invalid_config"
+        ? "pixel status unavailable: agency feed configuration is invalid"
+        : reason === "request_failed"
+          ? "pixel status unavailable: agency feed request failed"
+          : "pixel status unavailable: agency feed timed out or could not be read";
     return {
       configured: true,
-      error: err instanceof Error ? err.message : String(err),
-      pixel: {
-        status: null,
-        events_7d: null,
-        as_of: null,
-        niceseo_pixel_status: null,
-        served_fix_keys: [],
-        served_fix_paths: {},
-        found: false,
-      },
+      error: message,
+      pixel: emptyPixel,
     };
   }
 }

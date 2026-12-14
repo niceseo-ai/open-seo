@@ -5,7 +5,12 @@ import { mcpResponse } from "@/server/mcp/formatters";
 import { optionalMetaOutputSchema } from "@/server/mcp/output-schemas";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
 import { formatMcpTable, type McpTableColumn } from "@/server/mcp/table";
-import { projectIdSchema } from "@/server/mcp/schemas";
+import {
+  isBoundedInt,
+  isIsoCalendarDate,
+  isoCalendarDateSchema,
+  projectIdSchema,
+} from "@/server/mcp/schemas";
 import { buildDashboardUrl } from "@/server/mcp/urls";
 import { hasSelfHostedGoogleOAuthConfig } from "@/server/features/google/oauth-config";
 import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
@@ -100,6 +105,28 @@ function invalidRequest(
   });
 }
 
+// One thousand rows per page. A million is 1,000 pages, past any real query.
+const GSC_MAX_START_ROW = 1_000_000;
+
+function describeGscStatus(status: number): string {
+  if (status === 401 || status === 403) {
+    return "Search Console denied access to this property (no verified permission, or the connection was revoked).";
+  }
+  if (status === 429) {
+    return "Search Console rate limit reached. Retry shortly.";
+  }
+  if (status === 404) {
+    return "Search Console property not found. It may have been removed in Search Console.";
+  }
+  if (status === 0) {
+    return "Search Console did not respond in time. Retry shortly.";
+  }
+  if (status >= 400 && status < 500) {
+    return "Search Console rejected the request. Check the date range, filters, or URLs.";
+  }
+  return "Search Console reporting is temporarily unavailable.";
+}
+
 function describeGscError(error: unknown): string {
   if (error instanceof GscNotConnectedError) {
     return "Search Console is not connected for this project.";
@@ -107,10 +134,68 @@ function describeGscError(error: unknown): string {
   if (error instanceof GscTokenError) {
     return "The Search Console connection has expired or was revoked. Reconnect it to continue.";
   }
-  if (error instanceof GscApiError) {
-    return error.message;
+  if (error instanceof GscApiError) return describeGscStatus(error.status);
+  return "Search Console request failed.";
+}
+
+function searchConsoleNeedsReconnect(error: unknown): boolean {
+  if (error instanceof GscTokenError) return true;
+  return (
+    error instanceof GscApiError &&
+    (error.status === 401 || error.status === 403 || error.status === 404)
+  );
+}
+
+function searchConsoleFollowUp(error: unknown, connectUrl: string): string {
+  if (error instanceof GscNotConnectedError) {
+    return ` Connect it here: ${connectUrl}`;
   }
-  return error instanceof Error ? error.message : String(error);
+  if (searchConsoleNeedsReconnect(error)) {
+    return ` (reconnect at ${connectUrl})`;
+  }
+  return "";
+}
+
+function searchConsoleFailure(
+  error: unknown,
+  meta: ReturnType<typeof buildProjectMeta>,
+  connectUrl: string,
+) {
+  console.error("mcp.search_console:", error);
+  return mcpResponse({
+    text: `${describeGscError(error)}${searchConsoleFollowUp(error, connectUrl)}`,
+    meta,
+    structuredContent: {
+      ok: false,
+      reason:
+        error instanceof GscNotConnectedError ? "not_connected" : "api_error",
+      connectUrl,
+    },
+  });
+}
+
+const GSC_API_ERROR_STATUS = /^Search Console API error \((\d{3})\b/;
+
+const KNOWN_GSC_MESSAGES = new Set<string>([
+  "Search Console is not connected for this project.",
+  "Search Console is not connected for this project",
+  "The Search Console connection has expired or was revoked. Reconnect it to continue.",
+  describeGscStatus(401),
+  describeGscStatus(429),
+  describeGscStatus(404),
+  describeGscStatus(0),
+  describeGscStatus(400),
+  describeGscStatus(500),
+  "Search Console request failed.",
+  "Inspection failed",
+  "URL inspection failed.",
+]);
+
+function sanitizeInspectionError(error: string): string {
+  const statusText = GSC_API_ERROR_STATUS.exec(error)?.[1];
+  if (statusText !== undefined) return describeGscStatus(Number(statusText));
+  if (KNOWN_GSC_MESSAGES.has(error)) return error;
+  return "URL inspection failed.";
 }
 
 // ---------------------------------------------------------------------------
@@ -139,14 +224,10 @@ const perfInputSchema = {
     .describe(
       "Convenience window (default last_28_days). End is set ~3 days back for GSC data lag. Ignored if startDate+endDate are given. Max lookback is 16 months.",
     ),
-  startDate: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
+  startDate: isoCalendarDateSchema
     .optional()
     .describe("Explicit start (YYYY-MM-DD, Pacific Time). Use with endDate."),
-  endDate: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
+  endDate: isoCalendarDateSchema
     .optional()
     .describe("Explicit end (YYYY-MM-DD, Pacific Time). Use with startDate."),
   filters: z
@@ -165,7 +246,13 @@ const perfInputSchema = {
     .describe(
       "Rows per call (default 1000, max 1000). GSC sorts by clicks desc and can't filter by position — filter 'striking distance' positions client-side, and paginate with startRow when hasMore is true.",
     ),
-  startRow: z.number().int().min(0).optional().describe("Pagination offset."),
+  startRow: z
+    .number()
+    .int()
+    .min(0)
+    .max(GSC_MAX_START_ROW)
+    .optional()
+    .describe("Pagination offset (0 to 1000000)."),
   type: z
     .enum(GSC_SEARCH_TYPES)
     .optional()
@@ -250,6 +337,27 @@ export const getSearchConsolePerformanceTool = {
         "Provide both startDate and endDate, or neither (use dateRange instead).",
       );
     }
+    if (
+      (args.startDate !== undefined && !isIsoCalendarDate(args.startDate)) ||
+      (args.endDate !== undefined && !isIsoCalendarDate(args.endDate)) ||
+      (args.startDate !== undefined &&
+        args.endDate !== undefined &&
+        args.startDate > args.endDate)
+    ) {
+      return invalidRequest(
+        meta,
+        "startDate and endDate must be real YYYY-MM-DD dates, with startDate on or before endDate.",
+      );
+    }
+    if (
+      args.startRow !== undefined &&
+      !isBoundedInt(args.startRow, 0, GSC_MAX_START_ROW)
+    ) {
+      return invalidRequest(
+        meta,
+        `startRow must be an integer from 0 to ${GSC_MAX_START_ROW}.`,
+      );
+    }
 
     try {
       const result = await GscService.getPerformance(
@@ -287,16 +395,7 @@ export const getSearchConsolePerformanceTool = {
         },
       });
     } catch (error) {
-      const isNotConnected = error instanceof GscNotConnectedError;
-      return mcpResponse({
-        text: `${describeGscError(error)}${isNotConnected ? ` Connect it here: ${connectUrl}` : ` (reconnect at ${connectUrl})`}`,
-        meta,
-        structuredContent: {
-          ok: false,
-          reason: isNotConnected ? "not_connected" : "api_error",
-          connectUrl,
-        },
-      });
+      return searchConsoleFailure(error, meta, connectUrl);
     }
   }),
 };
@@ -375,7 +474,12 @@ export const inspectUrlsTool = {
         languageCode: args.languageCode,
       });
 
-      const summaryLines = results.slice(0, TEXT_SUMMARY_ROWS).map((r) => {
+      const safeResults = results.map((row) =>
+        typeof row.error === "string"
+          ? { ...row, error: sanitizeInspectionError(row.error) }
+          : row,
+      );
+      const summaryLines = safeResults.slice(0, TEXT_SUMMARY_ROWS).map((r) => {
         if (r.error) return `  ${r.url} — error: ${r.error}`;
         const index = r.result?.indexStatusResult;
         const verdict = index?.verdict ?? "UNKNOWN";
@@ -386,25 +490,16 @@ export const inspectUrlsTool = {
         return `  ${r.url} — ${verdict}: ${coverage}${canonical}`;
       });
       const text =
-        `${siteUrl} · inspected ${results.length} URL${results.length === 1 ? "" : "s"}\n` +
+        `${siteUrl} · inspected ${safeResults.length} URL${safeResults.length === 1 ? "" : "s"}\n` +
         summaryLines.join("\n");
 
       return mcpResponse({
         text,
         meta,
-        structuredContent: { ok: true, siteUrl, results },
+        structuredContent: { ok: true, siteUrl, results: safeResults },
       });
     } catch (error) {
-      const isNotConnected = error instanceof GscNotConnectedError;
-      return mcpResponse({
-        text: `${describeGscError(error)}${isNotConnected ? ` Connect it here: ${connectUrl}` : ` (reconnect at ${connectUrl})`}`,
-        meta,
-        structuredContent: {
-          ok: false,
-          reason: isNotConnected ? "not_connected" : "api_error",
-          connectUrl,
-        },
-      });
+      return searchConsoleFailure(error, meta, connectUrl);
     }
   }),
 };

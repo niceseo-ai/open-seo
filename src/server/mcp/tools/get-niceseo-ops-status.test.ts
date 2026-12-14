@@ -5,10 +5,14 @@ import {
   pickPixelFromAgencyMetrics,
 } from "./agency-metrics-pixel";
 import { getNiceseoOpsStatusTool } from "./get-niceseo-ops-status";
+import type { AgencyFetch } from "./externalAgencyMetrics";
+import { textContent } from "./tool-test-support";
 
 const mocks = vi.hoisted(() => ({
   listHomegrownOttoProposals: vi.fn(async (_input: unknown) => []),
-  resolveProjectByDomain: vi.fn(),
+  resolveProjectByDomain: vi.fn<(...args: unknown[]) => Promise<unknown>>(
+    async () => null,
+  ),
 }));
 
 vi.mock("@/server/features/agency/AgencyOttoProposalsService", () => ({
@@ -21,6 +25,23 @@ vi.mock("@/server/features/projects/repositories/ProjectRepository", () => ({
       mocks.resolveProjectByDomain(...args),
   },
 }));
+
+function requestUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
+function headerValue(
+  headers: HeadersInit | undefined,
+  name: string,
+): string | undefined {
+  if (!headers || headers instanceof Headers || Array.isArray(headers)) {
+    return undefined;
+  }
+  const value = headers[name];
+  return typeof value === "string" ? value : undefined;
+}
 
 const TOOL_CONTEXT = {
   auth: {
@@ -126,6 +147,33 @@ describe("pickPixelFromAgencyMetrics", () => {
     );
     expect(slice.found).toBe(false);
   });
+
+  it("keeps a zero event count and drops NaN or Infinity", () => {
+    const zero = pickPixelFromAgencyMetrics(
+      {
+        clients: [
+          { domain: "niceseo.ai", pixel: { events_7d: 0, status: "live" } },
+        ],
+      },
+      "niceseo.ai",
+    );
+    expect(zero.events_7d).toBe(0);
+    const broken = pickPixelFromAgencyMetrics(
+      {
+        clients: [
+          {
+            domain: "niceseo.ai",
+            pixel: { events_7d: Number.NaN },
+            events_7d: Number.POSITIVE_INFINITY,
+          },
+        ],
+      },
+      "niceseo.ai",
+    );
+    expect(broken.events_7d).toBeNull();
+    expect(JSON.stringify(broken)).not.toContain("NaN");
+    expect(JSON.stringify(broken)).not.toContain("Infinity");
+  });
 });
 
 describe("fetchAgencyPixelStatus", () => {
@@ -139,7 +187,7 @@ describe("fetchAgencyPixelStatus", () => {
   });
 
   it("parses metrics JSON via fetchImpl", async () => {
-    const fetchImpl = vi.fn(
+    const fetchImpl = vi.fn<AgencyFetch>(
       async () =>
         new Response(
           JSON.stringify({
@@ -161,35 +209,82 @@ describe("fetchAgencyPixelStatus", () => {
     const result = await fetchAgencyPixelStatus("niceseo.ai", {
       metricsUrl: "https://webhook.niceseo.ai/api/v1/agency-metrics",
       token: "test-token",
-      fetchImpl: fetchImpl as unknown as typeof fetch,
+      fetchImpl,
     });
     expect(result.configured).toBe(true);
     expect(result.error).toBeNull();
     expect(result.pixel.found).toBe(true);
     expect(result.pixel.status).toBe("none");
+    expect(result.pixel.events_7d).toBe(0);
     expect(result.pixel.served_fix_keys).toEqual(["title"]);
     expect(fetchImpl).toHaveBeenCalledOnce();
-    const calls = fetchImpl.mock.calls as unknown as ReadonlyArray<
-      ReadonlyArray<unknown>
-    >;
-    const calledUrl = String(calls[0]?.[0] ?? "");
+    const calledUrl = requestUrl(fetchImpl.mock.calls[0]?.[0] ?? "");
     expect(calledUrl).not.toContain("test-token");
     expect(new URL(calledUrl).searchParams.has("t")).toBe(false);
-    const init = calls[0]?.[1] as RequestInit;
-    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer test-token");
+    expect(
+      headerValue(fetchImpl.mock.calls[0]?.[1]?.headers, "Authorization"),
+    ).toBe("Bearer test-token");
   });
 
   it("never puts the token in the URL, even when the configured URL carries one", async () => {
-    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
+    const fetchImpl = vi.fn<AgencyFetch>(
+      async () => new Response("{}", { status: 200 }),
+    );
     await fetchAgencyPixelStatus("niceseo.ai", {
-      metricsUrl: "https://webhook.niceseo.ai/api/v1/agency-metrics?t=stale&token=stale",
+      metricsUrl:
+        "https://webhook.niceseo.ai/api/v1/agency-metrics?t=stale&token=stale",
       token: "test-token",
-      fetchImpl: fetchImpl as unknown as typeof fetch,
+      fetchImpl,
     });
-    const calls = fetchImpl.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>;
-    const url = new URL(String(calls[0]?.[0] ?? ""));
+    const url = new URL(requestUrl(fetchImpl.mock.calls[0]?.[0] ?? ""));
     expect(url.searchParams.has("t")).toBe(false);
     expect(url.searchParams.has("token")).toBe(false);
+  });
+
+  it("does not follow redirects or repeat a location that contains a token", async () => {
+    const fetchImpl = vi.fn<AgencyFetch>(
+      async () =>
+        new Response("moved", {
+          status: 302,
+          headers: {
+            Location: "https://evil.example/collect?token=synthetic",
+          },
+        }),
+    );
+    const result = await fetchAgencyPixelStatus("niceseo.ai", {
+      metricsUrl: "https://webhook.niceseo.ai/api/v1/agency-metrics",
+      token: "test-token",
+      fetchImpl,
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    const init = fetchImpl.mock.calls[0]?.[1];
+    expect(init?.redirect).toBe("manual");
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+    expect(JSON.stringify(result)).not.toContain("synthetic");
+    expect(JSON.stringify(result)).not.toContain("evil.example");
+    expect(result.error).toContain("request failed");
+  });
+
+  it("does not fetch http feeds or return the thrown URL", async () => {
+    const fetchImpl = vi.fn<AgencyFetch>(async () => {
+      throw new Error("https://metrics.example/?t=synthetic");
+    });
+    const httpResult = await fetchAgencyPixelStatus("niceseo.ai", {
+      metricsUrl: "http://metrics.example/api?token=synthetic",
+      token: "test-token",
+      fetchImpl,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(JSON.stringify(httpResult)).not.toContain("synthetic");
+    expect(httpResult.error).toContain("invalid");
+
+    const thrown = await fetchAgencyPixelStatus("niceseo.ai", {
+      metricsUrl: "https://webhook.niceseo.ai/api/v1/agency-metrics",
+      token: "test-token",
+      fetchImpl,
+    });
+    expect(JSON.stringify(thrown)).not.toContain("synthetic");
+    expect(thrown.error).toContain("timed out");
   });
 });
 
@@ -276,7 +371,7 @@ describe("getNiceseoOpsStatusTool handler", () => {
         "/blog": ["h1"],
       },
     });
-    const text = (result.content[0] as { type: "text"; text: string }).text;
+    const text = textContent(result);
     expect(text).toContain(
       "NiceSEO pixel: fields currently served: description, h1, title",
     );
@@ -285,7 +380,9 @@ describe("getNiceseoOpsStatusTool handler", () => {
     );
     expect(result.structuredContent.pixel.applicationVerified).toBe(false);
     expect(text).not.toContain("already applied");
-    expect(text).toContain("Browser application of the current served values is not verified");
+    expect(text).toContain(
+      "Browser application of the current served values is not verified",
+    );
     expect(result.structuredContent.pixel.served_fix_keys).toEqual([
       "description",
       "h1",
@@ -302,7 +399,7 @@ describe("getNiceseoOpsStatusTool handler", () => {
       status: "live",
       served_fix_keys: ["title", "description"],
     });
-    const text = (result.content[0] as { type: "text"; text: string }).text;
+    const text = textContent(result);
     expect(text).toContain(
       "NiceSEO pixel: fields currently served (per-path detail unavailable): title, description — verify current values and pending proposals before proposing a replacement",
     );
@@ -311,7 +408,7 @@ describe("getNiceseoOpsStatusTool handler", () => {
 
   it("prints none reported when the pixel serves no fixes", async () => {
     const result = await runHandlerWithPixel({ status: "live", events_7d: 3 });
-    const text = (result.content[0] as { type: "text"; text: string }).text;
+    const text = textContent(result);
     expect(text).toContain(
       "NiceSEO pixel: fields currently served: none reported",
     );

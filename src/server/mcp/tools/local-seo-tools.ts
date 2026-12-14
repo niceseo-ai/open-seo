@@ -8,7 +8,7 @@ import {
   type BusinessTaskEndpoint,
   type BusinessTaskOutcome,
 } from "@/server/lib/dataforseo";
-import { AppError } from "@/server/lib/errors";
+import { AppError, asAppError } from "@/server/lib/errors";
 import { buildCacheKey, getCached, setCached } from "@/server/lib/r2-cache";
 import { buildProjectMeta } from "@/server/mcp/context";
 import { mcpResponse } from "@/server/mcp/formatters";
@@ -98,15 +98,20 @@ async function pollBusinessTask(
     }
     return { status: "pending", result: null };
   } catch (error) {
-    // The task was already paid for at post; don't let a collection failure
-    // discard the only handle to it.
-    if (error instanceof AppError) {
-      throw new AppError(
-        error.code,
-        `${error.message} The queued task is still collectable — call again with taskId "${publicTaskId}" at no extra cost.`,
-      );
-    }
-    throw error;
+    // The task was already paid for at post. Keep the id in a structured
+    // field so a long or unsafe message cannot strip the only resume handle.
+    // Plain failures are wrapped too — rethrowing them drops the id.
+    const appError = asAppError(error);
+    const wrapped = new AppError(
+      appError?.code ?? "INTERNAL_ERROR",
+      appError?.message ?? (error instanceof Error ? error.message : undefined),
+      {
+        ...appError?.details,
+        resumableTaskId: publicTaskId,
+      },
+    );
+    wrapped.cause = error;
+    throw wrapped;
   }
 }
 

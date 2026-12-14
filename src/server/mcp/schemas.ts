@@ -27,3 +27,28 @@ export const languageCodeSchema = z
   .describe(
     "Language code (e.g. 'en', 'es', 'vi'). Defaults to the project's default market language (see list_projects).",
   );
+
+/** True for a real YYYY-MM-DD calendar day. `2026-02-31` and `2026-99-99` are false. */
+export function isIsoCalendarDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+/** Finite integer inside inclusive bounds. `0` is valid when `min` is 0. */
+export function isBoundedInt(value: number, min: number, max: number): boolean {
+  return Number.isInteger(value) && value >= min && value <= max;
+}
+
+export const isoCalendarDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine(isIsoCalendarDate, "Invalid calendar date.");
