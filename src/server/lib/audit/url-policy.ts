@@ -151,6 +151,20 @@ type DnsJsonResponse = {
   Answer?: DnsJsonAnswer[];
 };
 
+function isDnsJsonResponse(value: unknown): value is DnsJsonResponse {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * True only for a parsed public IP. Hostnames, junk, and private or reserved
+ * addresses are not proof the name is safe to fetch.
+ */
+function isProvenPublicAddress(address: string): boolean {
+  const host = normalizeHost(address);
+  if (!isIpLiteral(host)) return false;
+  return !isBlockedIpAddress(host);
+}
+
 async function resolveAddressRecords(
   hostname: string,
   type: "A" | "AAAA",
@@ -167,18 +181,36 @@ async function resolveAddressRecords(
     throw new Error(`DoH ${type} lookup failed: HTTP ${response.status}`);
   }
 
-  const body: DnsJsonResponse = await response.json();
-  // NXDOMAIN (3) is a real "no such name" answer, and NOERROR (0) without an
-  // Answer is a real empty family (an IPv4-only host's AAAA). Anything else
-  // (SERVFAIL, REFUSED, ...) leaves the family unknown, so it is an error.
-  if (body.Status === 3) return [];
-  if (body.Status !== 0) {
-    throw new Error(`DoH ${type} lookup failed: DNS status ${body.Status}`);
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new Error(`DoH ${type} lookup failed: malformed JSON`);
   }
-  if (!Array.isArray(body.Answer)) return [];
+  if (!isDnsJsonResponse(parsed)) {
+    throw new Error(`DoH ${type} lookup failed: malformed JSON`);
+  }
+
+  // Anything other than NOERROR (0) — NXDOMAIN, SERVFAIL, REFUSED, or a
+  // missing status — is not a proven public answer. NOERROR with no Answer
+  // is a real empty family (an IPv4-only host's AAAA lookup).
+  if (parsed.Status !== 0) {
+    throw new Error(`DoH ${type} lookup failed: DNS status ${parsed.Status}`);
+  }
+  if (!Array.isArray(parsed.Answer)) return [];
+
+  for (const answer of parsed.Answer) {
+    if (answer.type !== 5 || typeof answer.data !== "string") continue;
+    // isBlockedHost lowercases and strips one trailing dot, then applies the
+    // blocked-host and private-IP checks. A blocked CNAME fails the lookup
+    // even when this answer also carries a public A or AAAA record.
+    if (isBlockedHost(answer.data)) {
+      throw new Error(`DoH ${type} lookup failed: blocked CNAME target`);
+    }
+  }
 
   const expectedType = type === "A" ? 1 : 28;
-  return body.Answer.filter(
+  return parsed.Answer.filter(
     (answer): answer is Required<Pick<DnsJsonAnswer, "data" | "type">> =>
       answer.type === expectedType && typeof answer.data === "string",
   ).map((answer) => normalizeHost(answer.data));
@@ -189,10 +221,10 @@ type ResolveHostIps = (hostname: string) => Promise<string[]>;
 
 /**
  * Default resolver: DNS-over-HTTPS via fetch, so it works on Cloudflare
- * Workers and Node alike (no node:dns). Both A and AAAA must answer: if either
- * lookup fails (timeout, network error, SERVFAIL), the unseen family could
- * hold a private address, so the whole lookup throws and the caller fails
- * closed. Only a genuine empty answer (NOERROR/NXDOMAIN) counts as "none".
+ * Workers and Node alike (no node:dns). Both A and AAAA must answer. A
+ * transport failure, abort, non-OK HTTP status, malformed JSON, blocked
+ * CNAME, or any DNS status other than NOERROR fails the lookup. Only a
+ * genuine NOERROR empty family counts as "no address" for that family.
  */
 const resolveHostIpsViaDoh: ResolveHostIps = async (hostname) =>
   (
@@ -218,7 +250,13 @@ export async function hostnameResolvesToBlockedAddress(
 
   try {
     const addresses = await resolve(host);
-    return addresses.length === 0 || addresses.some(isBlockedIpAddress);
+    // Fail closed unless every returned address is a proven public IP. An
+    // empty result (no A/AAAA), a private address, or junk is not safe: the
+    // fetch that follows resolves the name again on its own.
+    return (
+      addresses.length === 0 ||
+      addresses.some((address) => !isProvenPublicAddress(address))
+    );
   } catch {
     return true;
   }
