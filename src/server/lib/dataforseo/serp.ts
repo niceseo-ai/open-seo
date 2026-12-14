@@ -16,6 +16,10 @@ import {
   parseTaskItems,
   type DataforseoApiResponse,
 } from "@/server/lib/dataforseo/envelope";
+import {
+  hostMatchesTarget,
+  organicSite,
+} from "@/server/lib/dataforseo/serp-host";
 import { AppError } from "@/server/lib/errors";
 
 /** DataForSEO bills SERPs in pages of 10; depth outside 10-100 is rejected. */
@@ -125,16 +129,6 @@ export interface RankCheckResult {
   serpFeatures: string[];
 }
 
-function normalizedHost(value: string): string {
-  return value.toLowerCase().replace(/^www\./, "");
-}
-
-function hostMatchesTarget(host: string, target: string): boolean {
-  const domain = normalizedHost(host);
-  const site = normalizedHost(target);
-  return domain === site || domain.endsWith(`.${site}`);
-}
-
 function referenceCitesTarget(reference: unknown, target: string): boolean {
   if (!reference || typeof reference !== "object") return false;
   const ref = reference as { domain?: unknown; url?: unknown };
@@ -176,16 +170,6 @@ function aiOverviewCitesTarget(items: SerpLiveItem[], target: string): boolean {
   return false;
 }
 
-// Since Dec 2026 DataForSEO reports organic results as domain "google.com" with
-// a google.com/goto?url=<token> link; the real site is only in breadcrumb
-// ("https://www.site.ca › page"), so unwrap it before matching the client.
-function organicSite(item: SerpLiveItem) {
-  const href = item.breadcrumb?.trim().split(/\s/)[0] ?? "";
-  if (item.domain?.toLowerCase() === "google.com" && URL.canParse(href))
-    return { domain: new URL(href).hostname, url: href };
-  return { domain: item.domain, url: item.url };
-}
-
 export function buildRankCheckResult(
   input: { keywordId: string; keyword: string; targetDomain: string },
   items: SerpLiveItem[],
@@ -193,9 +177,9 @@ export function buildRankCheckResult(
   const target = input.targetDomain.toLowerCase();
   const organicMatch = items.find((item) => {
     if (item.type !== "organic") return false;
-    const domain = organicSite(item).domain?.toLowerCase();
-    if (domain == null) return false;
-    return domain === target || domain.endsWith(`.${target}`);
+    const domain = organicSite(item).domain;
+    if (!domain) return false;
+    return hostMatchesTarget(domain, target);
   });
 
   const serpFeatures = [
