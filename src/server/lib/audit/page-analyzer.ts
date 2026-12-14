@@ -35,6 +35,35 @@ const MAX_ANCHOR_CHARS = 200;
  */
 const MAX_EXTRACTED_LINKS = 1_000;
 const MAX_EXTRACTED_IMAGES = 1_000;
+/** HTML spec ASCII whitespace: space, tab, LF, form feed, CR. */
+const ASCII_WHITESPACE = /[ \t\n\f\r]+/;
+const CRAWLER_DIRECTIVE_NAMES = new Set(["robots", "googlebot", "bingbot"]);
+const JSON_LD_MIME = "application/ld+json";
+
+/**
+ * Join every non-empty crawler directive. A single tag is returned verbatim
+ * so existing `content` text (spacing included) stays unchanged. Several tags
+ * are trimmed and comma-joined so a later `noindex` is not dropped.
+ */
+function joinCrawlerDirectives(contents: readonly string[]): string | null {
+  const nonEmpty = contents.filter((value) => value.trim() !== "");
+  if (nonEmpty.length > 1) {
+    return nonEmpty.map((value) => value.trim()).join(", ");
+  }
+  if (nonEmpty.length === 1) {
+    return nonEmpty[0] ?? null;
+  }
+  return contents.length === 0 ? null : (contents[0] ?? null);
+}
+
+function relHasToken(rel: string | undefined, token: string): boolean {
+  if (!rel) return false;
+  return rel.toLowerCase().split(ASCII_WHITESPACE).includes(token);
+}
+
+function isJsonLdScriptType(type: string | undefined): boolean {
+  return type?.split(";")[0]?.trim().toLowerCase() === JSON_LD_MIME;
+}
 
 interface OpenAnchor {
   href: string;
@@ -60,7 +89,7 @@ export function analyzeHtml(
   let noscriptDepth = 0;
   let metaDescription: string | null = null;
   let canonical: string | null = null;
-  let robotsMeta: string | null = null;
+  const crawlerDirectiveContents: string[] = [];
   let ogTitle: string | null = null;
   let ogDescription: string | null = null;
   let ogImage: string | null = null;
@@ -87,10 +116,11 @@ export function analyzeHtml(
 
   const handleMetaTag = (attribs: Record<string, string>) => {
     const content = attribs["content"];
-    if (attribs["name"] === "description") {
+    const name = attribs["name"]?.trim().toLowerCase();
+    if (name === "description") {
       metaDescription ??= content?.trim() ?? "";
-    } else if (attribs["name"] === "robots") {
-      robotsMeta ??= content ?? null;
+    } else if (name !== undefined && CRAWLER_DIRECTIVE_NAMES.has(name)) {
+      if (content !== undefined) crawlerDirectiveContents.push(content);
     } else if (attribs["property"] === "og:title") {
       ogTitle ??= content ?? null;
     } else if (attribs["property"] === "og:description") {
@@ -101,9 +131,12 @@ export function analyzeHtml(
   };
 
   const handleLinkTag = (attribs: Record<string, string>) => {
-    if (attribs["rel"] === "canonical") {
-      canonical ??= attribs["href"] ?? null;
-    } else if (attribs["rel"] === "alternate" && attribs["hreflang"]) {
+    const rel = attribs["rel"];
+    if (relHasToken(rel, "canonical")) {
+      if (canonical === null && attribs["href"] !== undefined) {
+        canonical = attribs["href"];
+      }
+    } else if (relHasToken(rel, "alternate") && attribs["hreflang"]) {
       hreflangTags.push(attribs["hreflang"]);
     }
   };
@@ -166,7 +199,7 @@ export function analyzeHtml(
             }
             break;
           case "script":
-            if (attribs["type"] === "application/ld+json") {
+            if (isJsonLdScriptType(attribs["type"])) {
               hasStructuredData = true;
             }
             break;
@@ -236,6 +269,7 @@ export function analyzeHtml(
   const rawText = (sawBody ? bodyParts : fallbackParts).join("");
   const bodyText = rawText.replace(/\s+/g, " ").trim();
   const wordCount = bodyText ? bodyText.split(/\s+/).length : 0;
+  const robotsMeta = joinCrawlerDirectives(crawlerDirectiveContents);
 
   return {
     url: pageUrl,
