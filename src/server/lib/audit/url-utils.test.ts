@@ -40,6 +40,11 @@ describe("normalizeUrl", () => {
       normalizeUrl("https://user:secret@Example.COM./path/?b=2&a=1#section"),
     ).toBe("https://example.com/path/?a=1&b=2");
   });
+
+  it("rejects an all-dot hostname", () => {
+    expect(normalizeUrl("https://./a")).toBeNull();
+    expect(normalizeUrl("https://../a")).toBeNull();
+  });
 });
 
 describe("canonicalUrlKey", () => {
@@ -116,6 +121,13 @@ describe("isSameOrigin", () => {
       isSameOrigin("https://example.com/page", "http://example.com:443"),
     ).toBe(false);
   });
+
+  it("rejects all-dot hostnames instead of folding them together", () => {
+    expect(isSameOrigin("https://./a", "https://./a")).toBe(false);
+    expect(isSameOrigin("https://../a", "https://../a")).toBe(false);
+    expect(isSameOrigin("https://./a", "https://../a")).toBe(false);
+    expect(isSameOrigin("https://./a", "https://example.com")).toBe(false);
+  });
 });
 
 describe("detectUrlTemplate", () => {
@@ -135,5 +147,19 @@ describe("getOrigin", () => {
     expect(getOrigin("https://example.com:8080/path?q=1")).toBe(
       "https://example.com:8080",
     );
+  });
+
+  it("strips a trailing DNS root dot so robots.txt matches the crawled host", () => {
+    const normalized = normalizeUrl("https://example.com./path");
+    expect(normalized).toBe("https://example.com/path");
+    expect(getOrigin("https://example.com./path")).toBe("https://example.com");
+    expect(getOrigin("https://example.com./path")).toBe(
+      new URL(normalized ?? "").origin,
+    );
+  });
+
+  it("rejects an all-dot hostname the same way an invalid URL fails", () => {
+    expect(() => getOrigin("https://./a")).toThrow(TypeError);
+    expect(() => getOrigin("https://../a")).toThrow(TypeError);
   });
 });

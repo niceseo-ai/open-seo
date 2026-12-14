@@ -35,7 +35,11 @@ export function normalizeUrl(url: string, base?: string): string | null {
 
     // Lowercase the hostname and drop a trailing DNS root dot. `example.com.`
     // is the same host as `example.com`; keeping the dot split one page into two.
-    parsed.hostname = hostnameIdentity(parsed.hostname);
+    // An all-dot host (`https://./a`, `https://../a`) strips to empty. Assigning
+    // that empty string is a no-op in the URL parser, so reject it here.
+    const host = hostnameIdentity(parsed.hostname);
+    if (!host) return null;
+    parsed.hostname = host;
 
     return parsed.toString();
   } catch {
@@ -93,6 +97,8 @@ function getEffectivePort(parsed: URL): string {
 function areEquivalentHostnames(a: string, b: string): boolean {
   const hostA = hostnameIdentity(a);
   const hostB = hostnameIdentity(b);
+  // All-dot hosts strip to empty and must not compare equal to each other.
+  if (!hostA || !hostB) return false;
   if (hostA === hostB) return true;
   return hostA === `www.${hostB}` || hostB === `www.${hostA}`;
 }
@@ -172,7 +178,20 @@ export function detectUrlTemplate(pathname: string): string {
 
 /**
  * Extract the origin (protocol + hostname + port) from a URL string.
+ *
+ * The hostname is normalized the same way as `normalizeUrl` (lowercase, no
+ * trailing DNS root dot). `robots-parser` keys rules off this origin; a
+ * leftover dot (`https://example.com.`) would not match the crawled host
+ * (`https://example.com`) and every Disallow would be skipped.
+ * An all-dot host strips to empty. The URL parser ignores that assignment,
+ * so this throws the same way an invalid URL does.
  */
 export function getOrigin(url: string): string {
-  return new URL(url).origin;
+  const parsed = new URL(url);
+  const host = hostnameIdentity(parsed.hostname);
+  if (!host) {
+    throw new TypeError("Invalid URL");
+  }
+  parsed.hostname = host;
+  return parsed.origin;
 }
