@@ -48,6 +48,11 @@ function finiteNumber(value: unknown): number | null {
   return null;
 }
 
+function positiveFiniteNumber(value: unknown): number | null {
+  const parsed = finiteNumber(value);
+  return parsed != null && parsed > 0 ? parsed : null;
+}
+
 /** Missing, NaN, Infinity, and negative counts cannot poison a ratio. */
 function nonNegativeCount(value: unknown): number {
   const parsed = finiteNumber(value);
@@ -66,7 +71,7 @@ export function sumSearchTotals(
     const rowImpressions = nonNegativeCount(row.impressions);
     clicks += rowClicks;
     impressions += rowImpressions;
-    const position = finiteNumber(row.position);
+    const position = positiveFiniteNumber(row.position);
     if (position != null && rowImpressions > 0) {
       weightedPosition += position * rowImpressions;
       positionImpressions += rowImpressions;
@@ -91,8 +96,9 @@ export function toDimensionRows(
     if (!key) continue;
     const impressions = nonNegativeCount(row.impressions);
     const clicks = nonNegativeCount(row.clicks);
-    const position = finiteNumber(row.position);
-    const reportedCtr = finiteNumber(row.ctr);
+    const position = positiveFiniteNumber(row.position);
+    const parsedCtr = finiteNumber(row.ctr);
+    const reportedCtr = parsedCtr === 0 ? 0 : parsedCtr;
     output.push({
       key,
       clicks,
@@ -126,7 +132,7 @@ export function buildStrikingDistanceRows(
   for (const row of rows) {
     const query = row.keys?.[0];
     const page = row.keys?.[1];
-    const position = finiteNumber(row.position);
+    const position = positiveFiniteNumber(row.position);
     // A NaN position used to win the "no current row yet" slot and then fail
     // the band filter, hiding a later in-band page for the same query.
     if (!query || !page || position == null) continue;

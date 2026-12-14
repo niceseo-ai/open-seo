@@ -48,10 +48,7 @@ function resolveCombinedDates(
 ) {
   if (!input.startDate && !input.endDate) {
     const endDate = shiftGa4Date(ga4DateInTimeZone(now, propertyTimeZone), -3);
-    return {
-      startDate: shiftGa4Date(endDate, -27),
-      endDate,
-    };
+    return { startDate: shiftGa4Date(endDate, -27), endDate };
   }
   return resolveGa4DateRange(input, propertyTimeZone, now).resolvedDateRange;
 }
@@ -59,10 +56,14 @@ function resolveCombinedDates(
 function normalizePageKey(value: string): string | null {
   const trimmed = value.trim();
   if (!trimmed || trimmed === "(not set)") return null;
+  // A hostless path such as `/pricing` must not become the fake host `pricing`.
+  if (!trimmed.includes("://") && trimmed.startsWith("/")) return null;
   try {
     const url = new URL(
       trimmed.includes("://") ? trimmed : `https://${trimmed}`,
     );
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!url.hostname) return null;
     let host = url.hostname.toLowerCase().replace(/\.$/, "");
     if (host.startsWith("www.")) {
       const rest = host.slice(4);
@@ -73,8 +74,7 @@ function normalizePageKey(value: string): string | null {
       (url.protocol === "http:" && url.port === "80") ||
       (url.protocol === "https:" && url.port === "443");
     if (url.port && !defaultPort) host += `:${url.port}`;
-    let path = url.pathname || "/";
-    if (path.length > 1) path = path.replace(/\/+$/, "");
+    const path = (url.pathname || "/").replace(/\/+$/, "") || "/";
     return `${host}${path}`;
   } catch {
     return null;
@@ -92,9 +92,13 @@ function finiteNumber(value: unknown): number | null {
   return null;
 }
 
-function nonNegativeCount(value: unknown): number {
+function positiveFiniteNumber(value: unknown): number | null {
   const parsed = finiteNumber(value);
-  return parsed != null && parsed > 0 ? parsed : 0;
+  return parsed != null && parsed > 0 ? parsed : null;
+}
+
+function nonNegativeCount(value: unknown): number {
+  return positiveFiniteNumber(value) ?? 0;
 }
 
 /** GA4 rates are a share of sessions (0..1), not a count per session. */
@@ -104,10 +108,9 @@ function unitRate(value: unknown): number {
   return parsed > 1 ? 1 : parsed;
 }
 
-function numberField(
-  row: Record<string, string | number | null>,
-  name: string,
-): number {
+type Ga4MetricRow = Record<string, string | number | null>;
+
+function numberField(row: Ga4MetricRow, name: string): number {
   return nonNegativeCount(row[name]);
 }
 
@@ -119,11 +122,8 @@ const ADDITIVE_GA4_METRICS = [
   "transactions",
 ] as const;
 
-function mergeGa4Rows(
-  current: Record<string, string | number | null>,
-  incoming: Record<string, string | number | null>,
-): Record<string, string | number | null> {
-  const merged: Record<string, string | number | null> = { ...current };
+function mergeGa4Rows(current: Ga4MetricRow, incoming: Ga4MetricRow) {
+  const merged: Ga4MetricRow = { ...current };
   for (const metric of ADDITIVE_GA4_METRICS) {
     merged[metric] =
       nonNegativeCount(current[metric]) + nonNegativeCount(incoming[metric]);
@@ -135,18 +135,16 @@ function mergeGa4Rows(
       ? null
       : (currentRevenue ?? 0) + (incomingRevenue ?? 0);
   const sessions = nonNegativeCount(merged.sessions);
-  merged.engagementRate =
-    sessions > 0 ? nonNegativeCount(merged.engagedSessions) / sessions : 0;
+  const engaged = nonNegativeCount(merged.engagedSessions);
+  merged.engagementRate = sessions > 0 ? unitRate(engaged / sessions) : 0;
   // sessionKeyEventRate is the share of sessions that included a key event.
   // keyEvents / sessions is events per session and can exceed 1.
   const currentSessions = nonNegativeCount(current.sessions);
   const incomingSessions = nonNegativeCount(incoming.sessions);
-  merged.sessionKeyEventRate =
-    sessions > 0
-      ? (currentSessions * unitRate(current.sessionKeyEventRate) +
-          incomingSessions * unitRate(incoming.sessionKeyEventRate)) /
-        sessions
-      : 0;
+  const weightedKeyRate =
+    currentSessions * unitRate(current.sessionKeyEventRate) +
+    incomingSessions * unitRate(incoming.sessionKeyEventRate);
+  merged.sessionKeyEventRate = sessions > 0 ? weightedKeyRate / sessions : 0;
   return merged;
 }
 
@@ -244,12 +242,19 @@ async function getOpportunities(
     channel: "organic_search",
   });
 
-  const ga4ByPage = new Map<string, Record<string, string | number | null>>();
+  const ga4ByPage = new Map<string, Ga4MetricRow>();
   let invalidGa4Rows = 0;
   for (const row of ga4.rows) {
-    const host = typeof row.hostName === "string" ? row.hostName : "";
-    const landing = typeof row.landingPage === "string" ? row.landingPage : "";
-    const key = normalizePageKey(`${host}${landing}`);
+    const host = typeof row.hostName === "string" ? row.hostName.trim() : "";
+    const landing =
+      typeof row.landingPage === "string" ? row.landingPage.trim() : "";
+    if (!host || host === "(not set)" || landing === "(not set)") {
+      invalidGa4Rows += 1;
+      continue;
+    }
+    const landingPath =
+      landing !== "" && !landing.startsWith("/") ? `/${landing}` : landing;
+    const key = normalizePageKey(`${host}${landingPath}`);
     if (!key) {
       invalidGa4Rows += 1;
       continue;
@@ -263,7 +268,7 @@ async function getOpportunities(
   const gscPages = new Map<string, GscPageAccum>();
   const unnormalizedGsc: GscPageAccum[] = [];
   for (const row of gsc.rows) {
-    const position = finiteNumber(row.position);
+    const position = positiveFiniteNumber(row.position);
     if (position == null) continue;
     const page = row.keys?.[0] ?? "";
     const impressions = nonNegativeCount(row.impressions);
@@ -289,15 +294,21 @@ async function getOpportunities(
   }
 
   const candidates: Candidate[] = [...gscPages.values(), ...unnormalizedGsc]
-    .filter((row) => row.bestPosition >= 4 && row.bestPosition <= 20)
     .map((row) => {
-      const analytics = row.normalizedPage
-        ? ga4ByPage.get(row.normalizedPage)
-        : undefined;
       const position =
         row.positionImpressions > 0
           ? row.weightedPosition / row.positionImpressions
           : row.bestPosition;
+      return { row, position };
+    })
+    .filter(
+      ({ row, position }) =>
+        row.bestPosition >= 4 && position >= 4 && position <= 20,
+    )
+    .map(({ row, position }) => {
+      const analytics = row.normalizedPage
+        ? ga4ByPage.get(row.normalizedPage)
+        : undefined;
       return {
         page: row.page,
         normalizedPage: row.normalizedPage,
@@ -311,17 +322,11 @@ async function getOpportunities(
               sessions: numberField(analytics, "sessions"),
               activeUsers: numberField(analytics, "activeUsers"),
               engagedSessions: numberField(analytics, "engagedSessions"),
-              engagementRate: numberField(analytics, "engagementRate"),
+              engagementRate: unitRate(analytics.engagementRate),
               keyEvents: numberField(analytics, "keyEvents"),
-              sessionKeyEventRate: numberField(
-                analytics,
-                "sessionKeyEventRate",
-              ),
+              sessionKeyEventRate: unitRate(analytics.sessionKeyEventRate),
               transactions: numberField(analytics, "transactions"),
-              purchaseRevenue:
-                typeof analytics.purchaseRevenue === "number"
-                  ? analytics.purchaseRevenue
-                  : null,
+              purchaseRevenue: finiteNumber(analytics.purchaseRevenue),
             }
           : null,
         score: null,
