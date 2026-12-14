@@ -95,8 +95,15 @@ export async function listProjectsEnsuringOne(organizationId: string) {
 function normalizeProjectDomain(domain: string | undefined) {
   if (domain === undefined) return undefined;
   try {
-    return normalizeBacklinksTarget(domain, { scope: "domain" }).apiTarget;
-  } catch {
+    // Same acceptance rules as the backlink fetch, then drop a trailing dot.
+    // `example.com.` is a valid FQDN and was stored as a second project.
+    const stored = normalizeBacklinksTarget(domain, {
+      scope: "domain",
+    }).apiTarget.replace(/\.+$/, "");
+    if (!stored) throw new Error("empty_domain");
+    return stored;
+  } catch (error) {
+    if (error instanceof AppError) throw error;
     throw new AppError(
       "VALIDATION_ERROR",
       "Enter a valid domain, like acme.com.",

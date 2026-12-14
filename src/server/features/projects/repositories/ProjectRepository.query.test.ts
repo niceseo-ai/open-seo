@@ -92,6 +92,20 @@ describe("normalizeProjectDomain", () => {
   it("strips :port after the host", () => {
     expect(normalizeProjectDomain("niceseo.ai:8080")).toBe("niceseo.ai");
   });
+
+  it("strips a trailing dot, www, query, and hash down to the bare host", () => {
+    expect(normalizeProjectDomain("https://WWW.Example.com./path?q=1#h")).toBe(
+      "example.com",
+    );
+    expect(normalizeProjectDomain("example.com?utm=1")).toBe("example.com");
+    expect(normalizeProjectDomain("   ")).toBeNull();
+  });
+
+  it("keeps the host the URL opens, not the text before the first colon", () => {
+    expect(normalizeProjectDomain("https://user:pass@example.com/docs")).toBe(
+      "example.com",
+    );
+  });
 });
 
 describe("getProjectsByDomain / getProjectByDomain", () => {
@@ -115,7 +129,7 @@ describe("getProjectsByDomain / getProjectByDomain", () => {
     });
 
     const rows = await ProjectRepository.getProjectsByDomain("example.com");
-    expect(rows.map((row) => row.id).sort()).toEqual([
+    expect(rows.map((row) => row.id).toSorted()).toEqual([
       "project_a",
       "project_b",
     ]);
@@ -126,6 +140,35 @@ describe("getProjectsByDomain / getProjectByDomain", () => {
 
     const rows = await ProjectRepository.getProjectsByDomain("niceseo.ai:8080");
     expect(rows.map((row) => row.domain)).toEqual(["niceseo.ai"]);
+  });
+
+  it("treats a trailing-dot FQDN as the same stored host", async () => {
+    await insertProject({ id: "project_dot", domain: "example.com." });
+
+    const fromBare = await ProjectRepository.getProjectsByDomain("example.com");
+    const fromDotted = await ProjectRepository.getProjectsByDomain(
+      "https://www.example.com./about",
+    );
+    expect(fromBare.map((row) => row.id)).toEqual(["project_dot"]);
+    expect(fromDotted.map((row) => row.id)).toEqual(["project_dot"]);
+  });
+
+  it("resolves a credential URL to the real host, not the username", async () => {
+    await insertProject({ id: "project_user", domain: "user" });
+    await insertProject({ id: "project_real", domain: "example.com" });
+
+    const rows = await ProjectRepository.getProjectsByDomain(
+      "https://user:pass@example.com/docs",
+    );
+    expect(rows.map((row) => row.id)).toEqual(["project_real"]);
+  });
+
+  it("matches a query-string paste to the bare stored host", async () => {
+    await insertProject({ id: "project_query", domain: "example.com" });
+
+    const rows =
+      await ProjectRepository.getProjectsByDomain("example.com?utm=1");
+    expect(rows.map((row) => row.id)).toEqual(["project_query"]);
   });
 
   it("matches stored scheme and trailing-slash forms against a bare host", async () => {
@@ -147,7 +190,7 @@ describe("getProjectsByDomain / getProjectByDomain", () => {
     });
 
     const rows = await ProjectRepository.getProjectsByDomain("client.com");
-    expect(rows.map((row) => row.id).sort()).toEqual([
+    expect(rows.map((row) => row.id).toSorted()).toEqual([
       "project_http",
       "project_http_www",
       "project_https",
@@ -195,6 +238,24 @@ describe("resolveProjectByDomain", () => {
         organizationId: "org_2",
       }),
     ).resolves.toEqual(expect.objectContaining({ id: "project_org2" }));
+  });
+
+  it("throws CONFLICT when a trailing-dot row duplicates the bare host", async () => {
+    await insertProject({ id: "project_bare", domain: "client.com" });
+    await insertProject({ id: "project_dot", domain: "client.com." });
+
+    await expect(
+      ProjectRepository.resolveProjectByDomain({
+        domain: "client.com",
+        organizationId: null,
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(
+      ProjectRepository.resolveProjectByDomain({
+        domain: "https://client.com./",
+        organizationId: "org_1",
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
   });
 
   it("throws CONFLICT when more than one project shares the domain", async () => {
