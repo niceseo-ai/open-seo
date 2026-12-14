@@ -13,6 +13,7 @@ function builder() {
   b.where = self;
   b.orderBy = self;
   b.limit = self;
+  // oxlint-disable-next-line unicorn/no-thenable -- the query stand-in is awaited like a Drizzle builder
   b.then = (
     resolve: (value: unknown) => unknown,
     reject: (reason: unknown) => unknown,
@@ -51,21 +52,28 @@ vi.mock("@/server/features/projects/repositories/ProjectRepository", () => ({
   ProjectRepository: {
     // Project resolution is covered in AgencyOttoPageInputsService.resolution.test.ts;
     // here the first queued rows stand in for the resolved project.
-    resolveProjectByDomain: async () =>
-      (queue.shift() as unknown[] | undefined)?.[0] ?? null,
+    resolveProjectByDomain: async () => queue.shift()?.[0] ?? null,
   },
 }));
 
-const audit: { id: string; startUrl: string | null; completedAt: string | null; startedAt: string | null } =
-  { id: "a1", startUrl: null, completedAt: "2026-09-17T04:26:06Z", startedAt: null };
+const audit: {
+  id: string;
+  startUrl: string | null;
+  completedAt: string | null;
+  startedAt: string | null;
+} = {
+  id: "a1",
+  startUrl: null,
+  completedAt: "2026-09-17T04:26:06Z",
+  startedAt: null,
+};
 
 vi.mock("@/server/features/audit/repositories/AuditRepository", () => ({
   AuditRepository: { getLatestAuditForProject: async () => audit },
 }));
 
-const { getAgencyOttoPageInputs } = await import(
-  "./AgencyOttoPageInputsService"
-);
+const { getAgencyOttoPageInputs } =
+  await import("./AgencyOttoPageInputsService");
 
 const page = (url: string) => ({
   url,
@@ -112,7 +120,7 @@ function seed(
   audit.startUrl = startUrl;
   queue.length = 0;
   queue.push([{ id: "p1", name: domain, domain, organizationId: null }]);
-  queue.push([...windowUrls].sort().map(page));
+  queue.push(windowUrls.toSorted().map(page));
   queue.push(allUrls.filter(isRootUrl).map(page));
 }
 
@@ -122,19 +130,39 @@ beforeEach(() => {
 });
 
 describe("homepage selection", () => {
+  it("still picks the crawled root when the caller adds a port and a trailing dot", async () => {
+    seed("millcreekbakery.ca", [
+      "https://www.millcreekbakery.ca/about",
+      "https://www.millcreekbakery.ca/",
+    ]);
+    const out = await getAgencyOttoPageInputs({
+      domain: "https://WWW.millcreekbakery.ca.:443/menu?ref=1",
+      organizationId: null,
+    });
+    expect(out.domain).toBe("millcreekbakery.ca");
+    expect(out.homepage?.url).toBe("https://www.millcreekbakery.ca/");
+    expect(out.homepageReason).toBe("ok");
+  });
+
   it("returns the root page of the project's own domain", async () => {
     seed("millcreekbakery.ca", [
       "https://millcreekbakery.ca/about",
       "https://millcreekbakery.ca/",
     ]);
-    const out = await getAgencyOttoPageInputs({ domain: "millcreekbakery.ca", organizationId: null });
+    const out = await getAgencyOttoPageInputs({
+      domain: "millcreekbakery.ca",
+      organizationId: null,
+    });
     expect(out.homepage?.path).toBe("/");
     expect(out.homepageReason).toBe("ok");
   });
 
   it("treats www as the same domain", async () => {
     seed("millcreekbakery.ca", ["https://www.millcreekbakery.ca/"]);
-    const out = await getAgencyOttoPageInputs({ domain: "millcreekbakery.ca", organizationId: null });
+    const out = await getAgencyOttoPageInputs({
+      domain: "millcreekbakery.ca",
+      organizationId: null,
+    });
     expect(out.homepage?.path).toBe("/");
     expect(out.homepageReason).toBe("ok");
   });
@@ -202,7 +230,10 @@ describe("homepage selection", () => {
       ["https://example.ca/en/", "https://example.ca/about"],
       "https://example.ca/en/",
     );
-    const out = await getAgencyOttoPageInputs({ domain: "example.ca", organizationId: null });
+    const out = await getAgencyOttoPageInputs({
+      domain: "example.ca",
+      organizationId: null,
+    });
     expect(out.homepage?.path).toBe("/en/");
     expect(out.homepageReason).toBe("ok");
   });
@@ -234,7 +265,10 @@ describe("homepage selection", () => {
 
   it("reports when nothing was crawled at all", async () => {
     seed("example.ca", []);
-    const out = await getAgencyOttoPageInputs({ domain: "example.ca", organizationId: null });
+    const out = await getAgencyOttoPageInputs({
+      domain: "example.ca",
+      organizationId: null,
+    });
     expect(out.homepage).toBeNull();
     expect(out.homepageReason).toBe("no_pages_crawled");
   });

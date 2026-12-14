@@ -18,14 +18,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/server/features/projects/repositories/ProjectRepository", () => ({
   ProjectRepository: mocks,
 }));
-vi.mock(
-  "@/server/features/sam-loops/repositories/SamLoopRepository",
-  () => ({
-    SamLoopRepository: {
-      ensureDefaultLoops: mocks.ensureDefaultLoops,
-    },
-  }),
-);
+vi.mock("@/server/features/sam-loops/repositories/SamLoopRepository", () => ({
+  SamLoopRepository: {
+    ensureDefaultLoops: mocks.ensureDefaultLoops,
+  },
+}));
 
 const defaultProject = {
   id: "project_default",
@@ -227,6 +224,22 @@ describe("project service", () => {
       await setProjectDomain("org_1", {
         projectId: "project_acme",
         domain: "https://www.Acme.com/pricing?ref=x",
+      });
+
+      expect(mocks.updateProjectDomain).toHaveBeenCalledWith(
+        "project_acme",
+        "org_1",
+        "acme.com",
+      );
+    });
+
+    it("stores a trailing-dot FQDN as the bare host", async () => {
+      mocks.updateProjectDomain.mockResolvedValue(namedProject);
+      const { setProjectDomain } = await import("./projects");
+
+      await setProjectDomain("org_1", {
+        projectId: "project_acme",
+        domain: "https://www.Acme.com.",
       });
 
       expect(mocks.updateProjectDomain).toHaveBeenCalledWith(

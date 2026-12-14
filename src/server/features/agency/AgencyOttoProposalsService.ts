@@ -4,7 +4,11 @@
  * from this layer. Jon's OTTO gate remains the only path to approved/.
  */
 import { env } from "cloudflare:workers";
-import { assertClientFieldsAllowed } from "./ClientFieldProtection";
+import { normalizeProjectDomain } from "@/server/features/projects/projectDomain";
+import {
+  assertClientFieldsAllowed,
+  canonicalFixKey,
+} from "./ClientFieldProtection";
 import { ProposalRejectionsRepository } from "./repositories/ProposalRejectionsRepository";
 import { proposalPayloadHash } from "./ProposalRejectionService";
 
@@ -71,20 +75,20 @@ export async function enqueueHomegrownOttoProposal(input: {
   rationale?: string | null;
   proposedBy?: HomegrownOttoProposal["proposedBy"];
 }): Promise<HomegrownOttoProposal> {
-  const domain = input.domain
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .replace(/^www\./, "")
-    .split("/")[0];
+  const domain = normalizeProjectDomain(input.domain);
   if (!domain) {
     throw new Error("domain_required");
   }
-  const fixes = Object.fromEntries(
-    Object.entries(input.fixes).filter(
-      ([, value]) => typeof value === "string" && value.trim().length > 0,
-    ),
-  );
+  const fixes: Record<string, string> = {};
+  for (const [rawKey, value] of Object.entries(input.fixes)) {
+    if (typeof value !== "string" || value.trim().length === 0) continue;
+    const key = canonicalFixKey(rawKey);
+    if (!key) continue;
+    // `Title` and `title` are one field. Keeping both would drop one silently
+    // and, on a protected host, could leave the blocked spelling in storage.
+    if (Object.hasOwn(fixes, key)) throw new Error("duplicate_fix_field");
+    fixes[key] = value;
+  }
   if (Object.keys(fixes).length === 0) {
     throw new Error("fixes_required");
   }
@@ -124,26 +128,87 @@ export async function enqueueHomegrownOttoProposal(input: {
  * the pull path below still round-trips the whole record, so nothing is
  * dropped from storage.
  */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringField(
+  record: Record<string, unknown>,
+  key: string,
+): string | null {
+  const value = record[key];
+  return typeof value === "string" ? value : null;
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value == null || typeof value === "string";
+}
+
+function knownStatus(value: unknown): HomegrownOttoProposal["status"] | null {
+  if (value == null) return "pending";
+  if (value === "pending" || value === "pulled" || value === "rejected") {
+    return value;
+  }
+  return null;
+}
+
+function knownAuthor(
+  value: unknown,
+): HomegrownOttoProposal["proposedBy"] | null {
+  if (value == null) return "api";
+  if (value === "sam" || value === "mcp" || value === "api") return value;
+  return null;
+}
+
 function toProposal(raw: unknown): HomegrownOttoProposal | null {
-  const r = raw as Partial<HomegrownOttoProposal> | null;
-  if (!r || typeof r.id !== "string" || typeof r.domain !== "string")
+  if (!isRecord(raw)) return null;
+  const id = stringField(raw, "id");
+  const domain = stringField(raw, "domain");
+  if (!id || !domain) return null;
+  // A non-string owner is corrupt. Treating it as null would make the row
+  // visible to every organization that can name the domain.
+  if (
+    !isOptionalString(raw.organizationId) ||
+    !isOptionalString(raw.projectId)
+  ) {
     return null;
+  }
+  const status = knownStatus(raw.status);
+  const proposedBy = knownAuthor(raw.proposedBy);
+  if (!status || !proposedBy) return null;
+  const fixes = raw.fixes;
+  const before = raw.before;
+  const humanReview = raw.humanReview;
+  const flags = raw.flags;
   return {
-    id: r.id,
-    domain: r.domain,
-    organizationId: r.organizationId ?? null,
-    projectId: r.projectId ?? null,
-    status: r.status ?? "pending",
-    proposedAt: r.proposedAt ?? "",
-    proposedBy: r.proposedBy ?? "api",
-    path: r.path ?? "/",
-    fixes: r.fixes ?? {},
-    before: r.before ?? {},
-    humanReview: r.humanReview ?? [],
-    flags: r.flags ?? [],
-    rationale: r.rationale ?? null,
-    pulledAt: r.pulledAt ?? null,
+    id,
+    domain,
+    organizationId: stringField(raw, "organizationId"),
+    projectId: stringField(raw, "projectId"),
+    status,
+    proposedAt: stringField(raw, "proposedAt") ?? "",
+    proposedBy,
+    path: stringField(raw, "path") ?? "/",
+    fixes: isRecord(fixes) ? stringRecord(fixes) : {},
+    before: isRecord(before) ? before : {},
+    humanReview: stringList(humanReview),
+    flags: stringList(flags),
+    rationale: stringField(raw, "rationale"),
+    pulledAt: stringField(raw, "pulledAt"),
   };
+}
+
+function stringRecord(record: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
 }
 
 export async function listHomegrownOttoProposals(input?: {
@@ -187,7 +252,9 @@ export async function listHomegrownOttoProposals(input?: {
       let stored: Record<string, unknown>;
       let proposal: HomegrownOttoProposal | null;
       try {
-        stored = JSON.parse(raw);
+        const parsed: unknown = JSON.parse(raw);
+        if (!isRecord(parsed)) continue;
+        stored = parsed;
         proposal = toProposal(stored);
       } catch {
         continue; // skip corrupt rows, never database failures
@@ -208,17 +275,11 @@ export async function listHomegrownOttoProposals(input?: {
       ) {
         continue;
       }
-      if (
-        input?.domain &&
-        proposal.domain !==
-          input.domain
-            .trim()
-            .toLowerCase()
-            .replace(/^https?:\/\//, "")
-            .replace(/^www\./, "")
-            .split("/")[0]
-      ) {
-        continue;
+      if (input?.domain) {
+        const wanted = normalizeProjectDomain(input.domain);
+        if (!wanted || normalizeProjectDomain(proposal.domain) !== wanted) {
+          continue;
+        }
       }
       out.push(proposal);
     }
@@ -236,14 +297,15 @@ export async function markHomegrownOttoProposalsPulled(
     if ((await ProposalRejectionsRepository.findByIds([id])).length) continue;
     const raw = await kv().get(proposalKey(id));
     if (!raw) continue;
-    let proposal: HomegrownOttoProposal;
+    let proposal: Record<string, unknown>;
     try {
-      proposal = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed)) continue;
+      proposal = parsed;
     } catch {
       continue;
     }
-    if (!proposal || proposal.id !== id || proposal.status !== "pending")
-      continue;
+    if (proposal.id !== id || proposal.status !== "pending") continue;
     proposal.status = "pulled";
     proposal.pulledAt = now;
     await kv().put(proposalKey(id), JSON.stringify(proposal));

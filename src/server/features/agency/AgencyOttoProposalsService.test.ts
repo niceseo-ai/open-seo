@@ -233,6 +233,74 @@ describe("client-owned heading protection", () => {
     },
   );
 
+  it.each(["Title", "H1", " title "])(
+    "refuses a case or space variant of a protected field (%s) before any write",
+    async (field) => {
+      await expect(
+        enqueueHomegrownOttoProposal({
+          domain: "https://www.cinnamoncounselling.ca:443/",
+          organizationId: "org_a",
+          fixes: { [field]: "Synthetic text" },
+        }),
+      ).rejects.toThrow("client_owned_heading_title");
+      expect(store.size).toBe(0);
+    },
+  );
+
+  it("stores one canonical key and refuses two spellings of the same field", async () => {
+    const row = await enqueueHomegrownOttoProposal({
+      domain: "other.example",
+      organizationId: "org_a",
+      fixes: { Description: "Synthetic description", OG_Title: "Social" },
+    });
+    expect(row.domain).toBe("other.example");
+    expect(row.fixes).toEqual({
+      description: "Synthetic description",
+      og_title: "Social",
+    });
+
+    await expect(
+      enqueueHomegrownOttoProposal({
+        domain: "other.example",
+        organizationId: "org_a",
+        fixes: { Title: "One", title: "Two" },
+      }),
+    ).rejects.toThrow("duplicate_fix_field");
+  });
+
+  it("stores a port, trailing dot, or userinfo URL as the host the URL opens", async () => {
+    const row = await enqueueHomegrownOttoProposal({
+      domain: "https://user:pass@www.Client.com.:8443/pricing?ref=1",
+      organizationId: "org_a",
+      fixes: { description: "Synthetic description" },
+    });
+    expect(row.domain).toBe("client.com");
+    const listed = await listHomegrownOttoProposals({
+      domain: "client.com",
+    });
+    expect(listed.map((proposal) => proposal.id)).toEqual([row.id]);
+  });
+
+  it("lists a legacy trailing-dot row when the caller asks for the bare host", async () => {
+    store.set("homegrown-otto:proposal-index", JSON.stringify(["dotted"]));
+    store.set(
+      "homegrown-otto:proposal:dotted",
+      JSON.stringify({
+        id: "dotted",
+        domain: "client.com.",
+        organizationId: "org_a",
+        status: "pending",
+        path: "/",
+        fixes: { description: "kept" },
+      }),
+    );
+    const rows = await listHomegrownOttoProposals({
+      domain: "https://www.client.com:443/pricing",
+    });
+    expect(rows.map((proposal) => proposal.id)).toEqual(["dotted"]);
+    expect(rows[0]?.domain).toBe("client.com.");
+  });
+
   it("preserves permitted fields and exact host boundaries", async () => {
     const description = await enqueueHomegrownOttoProposal({
       domain: "cinnamoncounselling.com",

@@ -6,6 +6,7 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { auditPages } from "@/db/schema";
 import { AuditRepository } from "@/server/features/audit/repositories/AuditRepository";
+import { normalizeProjectDomain } from "@/server/features/projects/projectDomain";
 import { ProjectRepository } from "@/server/features/projects/repositories/ProjectRepository";
 
 export type AgencyOttoPage = {
@@ -47,18 +48,11 @@ export type HomepageReason =
   | "no_pages_on_project_domain"
   | "root_not_in_audit";
 
-function normalizeDomain(raw: string): string {
-  let host = raw.trim().toLowerCase();
-  for (const prefix of ["https://", "http://"]) {
-    if (host.startsWith(prefix)) host = host.slice(prefix.length);
-  }
-  if (host.startsWith("www.")) host = host.slice(4);
-  return host.split("/")[0] ?? host;
-}
-
 function domainsMatch(a: string | null | undefined, b: string): boolean {
   if (!a) return false;
-  return normalizeDomain(a) === normalizeDomain(b);
+  const left = normalizeProjectDomain(a);
+  const right = normalizeProjectDomain(b);
+  return left != null && left === right;
 }
 
 function pathOf(url: string): string {
@@ -141,10 +135,12 @@ async function findProject(organizationId: string | null, domain: string) {
  * It is fetched by URL instead.
  */
 function rootUrlVariants(domain: string): string[] {
-  const bare = normalizeDomain(domain);
+  const bare = normalizeProjectDomain(domain);
+  if (!bare) return [];
   const out: string[] = [];
   for (const scheme of ["https://", "http://"]) {
-    for (const host of [bare, `www.${bare}`]) {
+    // Crawlers sometimes store the FQDN with its trailing dot.
+    for (const host of [bare, `www.${bare}`, `${bare}.`, `www.${bare}.`]) {
       out.push(`${scheme}${host}/`, `${scheme}${host}`);
     }
   }
@@ -214,7 +210,7 @@ export async function getAgencyOttoPageInputs(input: {
   organizationId: string | null;
   limit?: number;
 }): Promise<AgencyOttoPageInputs> {
-  const domain = normalizeDomain(input.domain);
+  const domain = normalizeProjectDomain(input.domain) ?? "";
   const limit = Math.min(Math.max(input.limit ?? 25, 1), 100);
   const empty: AgencyOttoPageInputs = {
     domain,

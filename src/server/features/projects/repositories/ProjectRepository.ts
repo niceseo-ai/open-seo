@@ -2,6 +2,9 @@ import { and, count, desc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { projects } from "@/db/schema";
 import { AppError } from "@/server/lib/errors";
+import { normalizeProjectDomain } from "@/server/features/projects/projectDomain";
+
+export { normalizeProjectDomain };
 
 async function listProjects(organizationId: string) {
   return db.query.projects.findMany({
@@ -57,29 +60,23 @@ async function getProjectById(projectId: string) {
   return project ?? null;
 }
 
-export function normalizeProjectDomain(
-  raw: string | null | undefined,
-): string | null {
-  if (raw == null) return null;
-  let host = raw.trim().toLowerCase();
-  for (const prefix of ["https://", "http://"]) {
-    if (host.startsWith(prefix)) host = host.slice(prefix.length);
-  }
-  if (host.startsWith("www.")) host = host.slice(4);
-  host = host.split("/")[0] ?? host;
-  const colon = host.indexOf(":");
-  if (colon !== -1) host = host.slice(0, colon);
-  return host || null;
-}
-
 function domainMatchSql(needle: string) {
+  // Stored rows predate canonical saves, including a trailing-dot FQDN
+  // (`example.com.`) that is the same site as `example.com`.
+  const dotted = `${needle}.`;
   return or(
     sql`lower(${projects.domain}) = ${needle}`,
+    sql`lower(${projects.domain}) = ${dotted}`,
     sql`lower(${projects.domain}) = ${`www.${needle}`}`,
+    sql`lower(${projects.domain}) = ${`www.${dotted}`}`,
     sql`lower(${projects.domain}) = ${`https://${needle}/`}`,
+    sql`lower(${projects.domain}) = ${`https://${dotted}/`}`,
     sql`lower(${projects.domain}) = ${`https://www.${needle}/`}`,
+    sql`lower(${projects.domain}) = ${`https://www.${dotted}/`}`,
     sql`lower(${projects.domain}) = ${`http://${needle}/`}`,
+    sql`lower(${projects.domain}) = ${`http://${dotted}/`}`,
     sql`lower(${projects.domain}) = ${`http://www.${needle}/`}`,
+    sql`lower(${projects.domain}) = ${`http://www.${dotted}/`}`,
   );
 }
 
