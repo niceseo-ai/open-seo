@@ -1,3 +1,4 @@
+import { waitUntil } from "cloudflare:workers";
 import { AppError } from "@/server/lib/errors";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import type { CreditFeature } from "@/shared/billing-credit-features";
@@ -12,7 +13,11 @@ import type { KeywordResearchRow } from "@/types/keywords";
 import type { ResolvedResearchKeywordsInput } from "@/types/schemas/keywords";
 import { z } from "zod";
 import { getKeywordDataProvider } from "@/shared/keyword-locations";
-import { type EnrichedKeyword, normalizeKeyword } from "./helpers";
+import {
+  mergeEnrichedKeyword,
+  type EnrichedKeyword,
+  normalizeKeyword,
+} from "./helpers";
 import {
   fetchGoogleAdsResearchRows,
   fetchResearchRowsBySource,
@@ -121,7 +126,7 @@ async function fetchAutoRows(
   const attempts: SourceAttempt[] = [];
   let lastSource: KeywordSource = "related";
   const accumulatedRows: EnrichedKeyword[] = [];
-  const seenKeywords = new Set<string>();
+  const indexByKeyword = new Map<string, number>();
 
   for (const source of AUTO_KEYWORD_SOURCES) {
     const rows = await fetchRowsFromSource(
@@ -132,9 +137,18 @@ async function fetchAutoRows(
       creditFeature,
     );
     for (const row of rows) {
-      if (accumulatedRows.length >= input.resultLimit) break;
-      if (seenKeywords.has(row.keyword)) continue;
-      seenKeywords.add(row.keyword);
+      const existingIndex = indexByKeyword.get(row.keyword);
+      if (existingIndex != null) {
+        const existing = accumulatedRows[existingIndex];
+        if (existing) {
+          accumulatedRows[existingIndex] = mergeEnrichedKeyword(existing, row);
+        }
+        continue;
+      }
+      // Keep scanning this source. A later copy of a keyword already kept can
+      // still fill in metrics, without admitting a new row past resultLimit.
+      if (accumulatedRows.length >= input.resultLimit) continue;
+      indexByKeyword.set(row.keyword, accumulatedRows.length);
       accumulatedRows.push(row);
     }
 
@@ -261,28 +275,51 @@ async function buildResearchCacheKey(
   });
 }
 
+// Cap concurrent D1 upserts. One rejection must not cancel the rest of the batch.
+const PERSIST_UPSERT_BATCH_SIZE = 100;
+
 function persistRows(
   input: ResolvedResearchKeywordsInput,
   rows: EnrichedKeyword[],
 ) {
-  void Promise.all(
-    rows.map((row) =>
-      KeywordResearchRepository.upsertKeywordMetric({
-        projectId: input.projectId,
-        keyword: row.keyword,
-        locationCode: input.locationCode,
-        languageCode: input.languageCode,
-        searchVolume: row.searchVolume,
-        cpc: row.cpc,
-        competition: row.competition,
-        keywordDifficulty: row.keywordDifficulty,
-        intent: row.intent,
-        monthlySearchesJson: JSON.stringify(row.trend),
-      }),
-    ),
-  ).catch((error) => {
-    console.error("keywords.research.persist-metrics failed:", error);
-  });
+  if (rows.length === 0) return;
+
+  // waitUntil, not void: workerd cancels unregistered pending I/O once the
+  // response is sent, so a fire-and-forget upsert never lands the metrics.
+  waitUntil(persistMetricChunks(input, rows));
+}
+
+async function persistMetricChunks(
+  input: ResolvedResearchKeywordsInput,
+  rows: EnrichedKeyword[],
+) {
+  for (let index = 0; index < rows.length; index += PERSIST_UPSERT_BATCH_SIZE) {
+    const chunk = rows.slice(index, index + PERSIST_UPSERT_BATCH_SIZE);
+    const settled = await Promise.allSettled(
+      chunk.map((row) =>
+        KeywordResearchRepository.upsertKeywordMetric({
+          projectId: input.projectId,
+          keyword: row.keyword,
+          locationCode: input.locationCode,
+          languageCode: input.languageCode,
+          searchVolume: row.searchVolume,
+          cpc: row.cpc,
+          competition: row.competition,
+          keywordDifficulty: row.keywordDifficulty,
+          intent: row.intent,
+          monthlySearchesJson: JSON.stringify(row.trend),
+        }),
+      ),
+    );
+    for (const [offset, result] of settled.entries()) {
+      if (result.status !== "rejected") continue;
+      console.error(
+        "keywords.research.persist-metrics failed:",
+        chunk[offset]?.keyword,
+        result.reason,
+      );
+    }
+  }
 }
 
 export async function research(

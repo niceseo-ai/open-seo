@@ -77,6 +77,10 @@ async function completeAudit(
     pagesTotal: number;
   },
 ) {
+  // Only a running audit can transition to completed. The watchdog and
+  // getStatus reconciler can already have marked the row failed while this
+  // finalize step is still in flight; without the status guard that write
+  // would report a dead audit as finished.
   await db
     .update(audits)
     .set({
@@ -89,6 +93,7 @@ async function completeAudit(
       and(
         eq(audits.id, auditId),
         eq(audits.workflowInstanceId, workflowInstanceId),
+        eq(audits.status, "running"),
       ),
     );
 }

@@ -25,6 +25,36 @@ const monthlySearchSchema = z.object({
 
 const monthlySearchesCodec = jsonCodec(z.array(monthlySearchSchema));
 
+type SavedMetric = NonNullable<ResolvedSaveKeywordsInput["metrics"]>[number];
+
+function preferIntent(
+  current: SavedMetric["intent"],
+  incoming: SavedMetric["intent"],
+) {
+  if (current && current !== "unknown") return current;
+  if (incoming && incoming !== "unknown") return incoming;
+  return current ?? incoming;
+}
+
+/** Keep the first measured value, including 0, and fill only real gaps. */
+function mergeSavedMetric(
+  current: SavedMetric,
+  incoming: SavedMetric,
+): SavedMetric {
+  return {
+    keyword: current.keyword,
+    searchVolume: current.searchVolume ?? incoming.searchVolume,
+    cpc: current.cpc ?? incoming.cpc,
+    competition: current.competition ?? incoming.competition,
+    keywordDifficulty: current.keywordDifficulty ?? incoming.keywordDifficulty,
+    intent: preferIntent(current.intent, incoming.intent),
+    monthlySearches:
+      current.monthlySearches && current.monthlySearches.length > 0
+        ? current.monthlySearches
+        : (incoming.monthlySearches ?? current.monthlySearches),
+  };
+}
+
 function parseMonthlySearches(payload: string | null): MonthlySearch[] {
   if (!payload) return [];
   const result = monthlySearchesCodec.safeParse(payload);
@@ -38,22 +68,20 @@ export async function saveKeywords(input: ResolvedSaveKeywordsInput) {
     ),
   ];
 
-  const metricByKeyword = new Map(
-    (input.metrics ?? [])
-      .map((metric) => {
-        const keyword = normalizeKeyword(metric.keyword);
-        if (!keyword || !normalizedKeywords.includes(keyword)) return null;
-        return [keyword, metric] as const;
-      })
-      .filter(
-        (
-          entry,
-        ): entry is readonly [
-          string,
-          NonNullable<typeof input.metrics>[number],
-        ] => entry != null,
-      ),
-  );
+  const allowedKeywords = new Set(normalizedKeywords);
+  const metricByKeyword = new Map<string, SavedMetric>();
+  for (const metric of input.metrics ?? []) {
+    const keyword = normalizeKeyword(metric.keyword);
+    if (!keyword || !allowedKeywords.has(keyword)) continue;
+    const normalizedMetric = { ...metric, keyword };
+    const existing = metricByKeyword.get(keyword);
+    metricByKeyword.set(
+      keyword,
+      existing
+        ? mergeSavedMetric(existing, normalizedMetric)
+        : normalizedMetric,
+    );
+  }
 
   if (metricByKeyword.size > 0) {
     await Promise.all(
