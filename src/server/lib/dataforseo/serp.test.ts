@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- organic host cases sit with the existing rank-check tests */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/server/lib/runtime-env", () => ({
@@ -264,6 +265,62 @@ describe("rank check task queue", () => {
 function overview(extra: Record<string, unknown>): SerpLiveItem {
   return { type: "ai_overview", ...extra } as SerpLiveItem;
 }
+
+describe("buildRankCheckResult organic host matching", () => {
+  const input = {
+    keywordId: "kw-1",
+    keyword: "alpha",
+    targetDomain: "example.com",
+  };
+
+  it("matches a www. target against a bare organic host at the exact position", () => {
+    const result = buildRankCheckResult(
+      { ...input, targetDomain: "www.example.com" },
+      [
+        {
+          type: "organic",
+          rank_group: 1,
+          domain: "notexample.com",
+          url: "https://notexample.com",
+        },
+        {
+          type: "organic",
+          rank_group: 5,
+          domain: "example.com",
+          url: "https://example.com/page",
+        },
+      ],
+    );
+    expect(result.position).toBe(5);
+    expect(result.url).toBe("https://example.com/page");
+  });
+
+  it("matches a bare target against a www. organic host at position 3", () => {
+    const result = buildRankCheckResult(input, [
+      {
+        type: "organic",
+        rank_group: 3,
+        domain: "www.example.com",
+        url: "https://www.example.com/page",
+      },
+    ]);
+    expect(result.position).toBe(3);
+    expect(result.url).toBe("https://www.example.com/page");
+  });
+
+  it("does not treat notexample.com as example.com", () => {
+    const result = buildRankCheckResult(input, [
+      {
+        type: "organic",
+        rank_group: 1,
+        domain: "notexample.com",
+        url: "https://notexample.com",
+      },
+    ]);
+    expect(result.position).toBeNull();
+    expect(result.url).toBeNull();
+  });
+});
 
 describe("buildRankCheckResult AI Overview citation", () => {
   const input = {

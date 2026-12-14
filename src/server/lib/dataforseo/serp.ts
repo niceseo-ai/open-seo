@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- rank-check parsing stays in this DataForSEO module */
 import { z } from "zod";
 import {
   SerpGoogleLocalFinderLiveAdvancedRequestInfo,
@@ -176,13 +177,39 @@ function aiOverviewCitesTarget(items: SerpLiveItem[], target: string): boolean {
   return false;
 }
 
-// Since Dec 2026 DataForSEO reports organic results as domain "google.com" with
-// a google.com/goto?url=<token> link; the real site is only in breadcrumb
-// ("https://www.site.ca › page"), so unwrap it before matching the client.
+function isGoogleWrapperDomain(domain: string | null | undefined): boolean {
+  return normalizedHost(domain ?? "") === "google.com";
+}
+
+// Since Dec 2026 DataForSEO reports organic results as domain "google.com"
+// (or "www.google.com") with a google.com/goto?url=<token> link. The real
+// site is only in breadcrumb ("https://www.site.ca › page", or a schemeless
+// "www.site.ca › page"), so unwrap it before matching the client.
+function unwrapGoogleBreadcrumb(breadcrumb: string | null | undefined): {
+  domain: string;
+  url: string;
+} | null {
+  const token = breadcrumb?.trim().split(/\s/)[0] ?? "";
+  if (!token) return null;
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(token);
+  // A bare word ("Reddit") is not a host. Skip it instead of throwing.
+  if (!hasScheme && !token.includes(".")) return null;
+  const candidate = hasScheme ? token : `https://${token}`;
+  try {
+    if (!URL.canParse(candidate)) return null;
+    const parsed = new URL(candidate);
+    if (!parsed.hostname.includes(".")) return null;
+    return { domain: parsed.hostname, url: hasScheme ? token : candidate };
+  } catch {
+    return null;
+  }
+}
+
 function organicSite(item: SerpLiveItem) {
-  const href = item.breadcrumb?.trim().split(/\s/)[0] ?? "";
-  if (item.domain?.toLowerCase() === "google.com" && URL.canParse(href))
-    return { domain: new URL(href).hostname, url: href };
+  if (isGoogleWrapperDomain(item.domain)) {
+    const unwrapped = unwrapGoogleBreadcrumb(item.breadcrumb);
+    if (unwrapped) return unwrapped;
+  }
   return { domain: item.domain, url: item.url };
 }
 
@@ -193,9 +220,9 @@ export function buildRankCheckResult(
   const target = input.targetDomain.toLowerCase();
   const organicMatch = items.find((item) => {
     if (item.type !== "organic") return false;
-    const domain = organicSite(item).domain?.toLowerCase();
-    if (domain == null) return false;
-    return domain === target || domain.endsWith(`.${target}`);
+    const domain = organicSite(item).domain;
+    if (!domain) return false;
+    return hostMatchesTarget(domain, target);
   });
 
   const serpFeatures = [

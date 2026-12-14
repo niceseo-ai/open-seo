@@ -31,4 +31,47 @@ describe("buildRankCheckResult google.com/goto wrapped results", () => {
     expect(result.position).toBe(4);
     expect(result.url).toBe("https://www.millcreekbakery.ca");
   });
+
+  it("unwraps www.google.com when the breadcrumb is an absolute URL", () => {
+    const result = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "bakeries kelowna",
+        targetDomain: "millcreekbakery.ca",
+      },
+      [
+        wrapped(1, "Reddit · r/kelowna"),
+        {
+          ...wrapped(4, "https://www.millcreekbakery.ca"),
+          domain: "www.google.com",
+        },
+      ],
+    );
+    expect(result.position).toBe(4);
+    expect(result.url).toBe("https://www.millcreekbakery.ca");
+  });
+
+  it("does not throw on a schemeless breadcrumb token", () => {
+    const items = [
+      { ...wrapped(1, ":::"), domain: "www.google.com" },
+      {
+        ...wrapped(2, "www.millcreekbakery.ca › menu"),
+        domain: "www.google.com",
+      },
+    ];
+    const rank = () =>
+      buildRankCheckResult(
+        {
+          keywordId: "kw-1",
+          keyword: "bakeries kelowna",
+          targetDomain: "millcreekbakery.ca",
+        },
+        items,
+      );
+    expect(rank).not.toThrow();
+    expect(rank()).toMatchObject({
+      position: 2,
+      url: "https://www.millcreekbakery.ca",
+    });
+  });
 });
