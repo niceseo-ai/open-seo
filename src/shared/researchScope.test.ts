@@ -35,6 +35,17 @@ describe("parseResearchTarget", () => {
     });
   });
 
+  it("treats a trailing DNS root dot as the same host", () => {
+    const target = parseOk("https://www.example.com./blog/");
+    expect(target).toMatchObject({
+      scope: "subfolder",
+      hostname: "example.com",
+      urlHostname: "www.example.com",
+      path: "/blog",
+      display: "example.com/blog",
+    });
+  });
+
   it("strips query strings and fragments without failing", () => {
     const target = parseOk("https://example.com/blog?utm_source=x#section");
     expect(target.path).toBe("/blog");
@@ -137,6 +148,24 @@ describe("urlMatchesResearchTarget", () => {
       true,
     );
     expect(urlMatchesResearchTarget("https://notexample.com/x", subs)).toBe(
+      false,
+    );
+  });
+
+  it("matches a trailing DNS dot on the result URL and on subdomains", () => {
+    const domain = parseOk("example.com.", "domain");
+    expect(domain.hostname).toBe("example.com");
+    expect(urlMatchesResearchTarget("https://example.com./blog", domain)).toBe(
+      true,
+    );
+    expect(
+      urlMatchesResearchTarget("https://www.example.com./blog", domain),
+    ).toBe(true);
+    const subs = parseOk("example.com", "subdomains");
+    expect(urlMatchesResearchTarget("https://blog.example.com./x", subs)).toBe(
+      true,
+    );
+    expect(urlMatchesResearchTarget("https://notexample.com./x", subs)).toBe(
       false,
     );
   });
