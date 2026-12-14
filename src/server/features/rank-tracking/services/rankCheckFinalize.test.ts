@@ -152,4 +152,123 @@ describe("completeRankCheckRunFromSnapshots", () => {
     ).resolves.toBeNull();
     expect(mocks.getSnapshotsForRun).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { keywordsTotal: 0, label: "zero" },
+    { keywordsTotal: Number.NaN, label: "NaN" },
+    { keywordsTotal: Number.NEGATIVE_INFINITY, label: "non-finite" },
+    { keywordsTotal: -1, label: "negative" },
+  ])(
+    "fails a $label total with zero snapshots and does not bump lastCheckedAt",
+    async ({ keywordsTotal }) => {
+      mocks.getSnapshotsForRun.mockResolvedValue([]);
+
+      const result = await completeRankCheckRunFromSnapshots({
+        run: { ...baseRun, keywordsTotal },
+        batchError: "DataForSEO task_post validation rejection (40501)",
+      });
+
+      expect(result).toMatchObject({
+        status: "failed",
+        keywordsChecked: 0,
+        keywordsTotal: 0,
+      });
+      expect(mocks.updateRun).toHaveBeenCalledWith(
+        "run_1",
+        expect.objectContaining({
+          status: "failed",
+          keywordsChecked: 0,
+          errorMessage:
+            "Rank check produced no keyword snapshots. Error: DataForSEO task_post validation rejection (40501)",
+        }),
+      );
+      expect(mocks.updateConfig).not.toHaveBeenCalled();
+    },
+  );
+
+  it("fails a zero total with no batch error instead of completing an empty run", async () => {
+    mocks.getSnapshotsForRun.mockResolvedValue([]);
+
+    const result = await completeRankCheckRunFromSnapshots({
+      run: { ...baseRun, keywordsTotal: 0 },
+    });
+
+    expect(result).toMatchObject({
+      status: "failed",
+      keywordsChecked: 0,
+      keywordsTotal: 0,
+    });
+    expect(mocks.updateRun).toHaveBeenCalledWith(
+      "run_1",
+      expect.objectContaining({
+        status: "failed",
+        errorMessage: "Rank check produced no keyword snapshots",
+      }),
+    );
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
+  });
+
+  it("keeps a zero-total run open for the watchdog until a snapshot exists", async () => {
+    mocks.getSnapshotsForRun.mockResolvedValue([]);
+
+    await expect(
+      completeRankCheckRunFromSnapshots({
+        run: { ...baseRun, keywordsTotal: 0 },
+        requireFullCoverage: true,
+      }),
+    ).resolves.toBeNull();
+    expect(mocks.updateRun).not.toHaveBeenCalled();
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
+  });
+
+  it("closes a zero-total run once snapshots exist so paid results stay visible", async () => {
+    mocks.getSnapshotsForRun.mockResolvedValue([
+      { trackingKeywordId: "kw_1" },
+      { trackingKeywordId: "kw_1" },
+    ]);
+
+    const result = await completeRankCheckRunFromSnapshots({
+      run: { ...baseRun, keywordsTotal: 0 },
+      requireFullCoverage: true,
+    });
+
+    expect(result).toMatchObject({
+      status: "completed",
+      keywordsChecked: 1,
+      keywordsTotal: 1,
+    });
+    expect(mocks.updateConfig).toHaveBeenCalledWith(
+      "config_1",
+      "project_1",
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- vitest asymmetric matcher
+      expect.objectContaining({ lastCheckedAt: expect.any(String) }),
+    );
+  });
+
+  it("counts each keyword once when snapshots repeat it", async () => {
+    mocks.getSnapshotsForRun.mockResolvedValue([
+      { trackingKeywordId: "kw_1" },
+      { trackingKeywordId: "kw_1" },
+      { trackingKeywordId: "kw_2" },
+      { trackingKeywordId: "kw_2" },
+    ]);
+
+    const result = await completeRankCheckRunFromSnapshots({
+      run: { ...baseRun, keywordsTotal: 4 },
+    });
+
+    expect(result).toMatchObject({
+      status: "completed",
+      keywordsChecked: 2,
+      keywordsTotal: 4,
+    });
+    expect(mocks.updateRun).toHaveBeenCalledWith(
+      "run_1",
+      expect.objectContaining({
+        status: "completed",
+        keywordsChecked: 2,
+        errorMessage: "2 keyword(s) could not be checked",
+      }),
+    );
+  });
 });
