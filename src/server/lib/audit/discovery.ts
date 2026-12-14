@@ -186,11 +186,18 @@ async function readResponseText(
         } else {
           oversized = true;
         }
-        await reader.cancel();
+        await reader.cancel().catch(() => undefined);
         break;
       }
       chunks.push(value.slice());
       total += value.byteLength;
+      // Prefix mode is finished at the cap. Waiting for another read pulls
+      // one extra chunk when a read lands exactly on maxBytes. Exact mode
+      // keeps reading so a body of maxBytes + 1 is still rejected.
+      if (mode === "prefix" && total >= maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
     }
   } finally {
     try {
@@ -246,11 +253,15 @@ async function fetchSitemapDocumentWithRetry(
       );
       const finalUrl = fetched && normalizeUrl(fetched.url);
       if (!fetched || !finalUrl) {
+        if (fetched && !finalUrl) {
+          await discardResponseBody(fetched.response);
+        }
         return { nestedSitemaps: [], pageUrls: [], timedOut: false };
       }
       const { response } = fetched;
 
       if (!response.ok) {
+        await discardResponseBody(response);
         return { nestedSitemaps: [], pageUrls: [], timedOut: false };
       }
 

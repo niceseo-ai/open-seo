@@ -186,3 +186,40 @@ describe("discoverUrls robots.txt body cap", () => {
     expect(pulled).toBeLessThan(totalBytes);
   });
 });
+
+describe("discoverUrls sitemap non-OK body", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("cancels a non-OK sitemap response body", async () => {
+    let cancels = 0;
+    const result = await discoverUrls(
+      "https://example.com",
+      10,
+      async (url) => {
+        if (!url.endsWith("/sitemap.xml")) return null;
+        return {
+          url,
+          response: new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("<html>no</html>"));
+              },
+              cancel() {
+                cancels += 1;
+              },
+            }),
+            { status: 404, headers: { "content-type": "text/html" } },
+          ),
+        };
+      },
+    );
+
+    expect(result.urls).toEqual([]);
+    expect(cancels).toBe(1);
+  });
+});

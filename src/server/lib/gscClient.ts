@@ -101,7 +101,8 @@ async function readLimitedText(
       if (piece.byteLength < value.byteLength) break;
     }
     // A body that lands exactly on the cap can still have unread bytes.
-    if (total >= maxBytes) await reader.cancel();
+    // A late cancel error must not discard the prefix already captured.
+    if (total >= maxBytes) await reader.cancel().catch(() => undefined);
   } finally {
     try {
       reader.releaseLock();

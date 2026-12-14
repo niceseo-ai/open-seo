@@ -81,6 +81,27 @@ describe("ga4Client retry and body limits", () => {
     }
   });
 
+  it("parses an asctime Retry-After as UTC, not the host timezone", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-14T07:00:00.000Z"));
+    try {
+      mocks.fetch.mockResolvedValueOnce(
+        new Response("{}", {
+          status: 429,
+          headers: { "retry-after": "Mon Dec 14 08:00:00 2026" },
+        }),
+      );
+      await expect(dataClient().runReport(reportRequest)).rejects.toMatchObject(
+        {
+          status: 429,
+          retryAfterSeconds: 3600,
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stops reading an oversized Analytics error body", async () => {
     let pulled = 0;
     const chunk = new Uint8Array(4_000);

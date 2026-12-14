@@ -264,7 +264,7 @@ async function readTextUpTo(response: Response, maxBytes: number) {
       parts.push(decoder.decode(chunk, { stream: true }));
 
       if (bytesRead >= maxBytes) {
-        await reader.cancel();
+        await reader.cancel().catch(() => undefined);
         break;
       }
     }

@@ -422,14 +422,17 @@ function safeRetryAfter(response: Response): number | null {
     if (!Number.isFinite(seconds)) return null;
     return Math.min(seconds, 86_400);
   }
+  // RFC 9110 §5.6.7 asctime-date has no timezone and is always GMT.
+  // Date.parse reads that form in the host timezone unless GMT is appended.
+  const isAsctime = HTTP_DATE_ASCTIME.test(value);
   if (
     !HTTP_DATE_IMF.test(value) &&
     !HTTP_DATE_RFC850.test(value) &&
-    !HTTP_DATE_ASCTIME.test(value)
+    !isAsctime
   ) {
     return null;
   }
-  const dateMs = Date.parse(value);
+  const dateMs = Date.parse(isAsctime ? `${value} GMT` : value);
   if (!Number.isFinite(dateMs)) return null;
   const seconds = Math.ceil((dateMs - Date.now()) / 1000);
   if (seconds <= 0) return 0;
@@ -465,7 +468,8 @@ async function readLimitedText(
       if (piece.byteLength < value.byteLength) break;
     }
     // A body that lands exactly on the cap can still have unread bytes.
-    if (total >= maxBytes) await reader.cancel();
+    // A late cancel error must not discard the prefix already captured.
+    if (total >= maxBytes) await reader.cancel().catch(() => undefined);
   } finally {
     try {
       reader.releaseLock();
