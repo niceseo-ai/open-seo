@@ -37,22 +37,52 @@ const STRIKING_DISTANCE_MIN_POSITION = 5;
 const STRIKING_DISTANCE_MAX_POSITION = 20;
 const STRIKING_DISTANCE_ROW_LIMIT = 100;
 
+function finiteNumber(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function positiveFiniteNumber(value: unknown): number | null {
+  const parsed = finiteNumber(value);
+  return parsed != null && parsed > 0 ? parsed : null;
+}
+
+/** Missing, NaN, Infinity, and negative counts cannot poison a ratio. */
+function nonNegativeCount(value: unknown): number {
+  const parsed = finiteNumber(value);
+  return parsed != null && parsed > 0 ? parsed : 0;
+}
+
 export function sumSearchTotals(
   rows: GscSearchAnalyticsRow[],
 ): SearchPerformanceTotals {
   let clicks = 0;
   let impressions = 0;
   let weightedPosition = 0;
+  let positionImpressions = 0;
   for (const row of rows) {
-    clicks += row.clicks;
-    impressions += row.impressions;
-    weightedPosition += row.position * row.impressions;
+    const rowClicks = nonNegativeCount(row.clicks);
+    const rowImpressions = nonNegativeCount(row.impressions);
+    clicks += rowClicks;
+    impressions += rowImpressions;
+    const position = positiveFiniteNumber(row.position);
+    if (position != null && rowImpressions > 0) {
+      weightedPosition += position * rowImpressions;
+      positionImpressions += rowImpressions;
+    }
   }
   return {
     clicks,
     impressions,
     ctr: impressions > 0 ? clicks / impressions : 0,
-    position: impressions > 0 ? weightedPosition / impressions : 0,
+    position:
+      positionImpressions > 0 ? weightedPosition / positionImpressions : 0,
   };
 }
 
@@ -64,12 +94,22 @@ export function toDimensionRows(
   for (const row of rows) {
     const key = row.keys?.[0];
     if (!key) continue;
+    const impressions = nonNegativeCount(row.impressions);
+    const clicks = nonNegativeCount(row.clicks);
+    const position = positiveFiniteNumber(row.position);
+    const parsedCtr = finiteNumber(row.ctr);
+    const reportedCtr = parsedCtr === 0 ? 0 : parsedCtr;
     output.push({
       key,
-      clicks: row.clicks,
-      impressions: row.impressions,
-      ctr: row.ctr,
-      position: row.position,
+      clicks,
+      impressions,
+      ctr:
+        reportedCtr != null && reportedCtr >= 0
+          ? reportedCtr
+          : impressions > 0
+            ? clicks / impressions
+            : 0,
+      position: position ?? 0,
     });
   }
   return output;
@@ -92,22 +132,25 @@ export function buildStrikingDistanceRows(
   for (const row of rows) {
     const query = row.keys?.[0];
     const page = row.keys?.[1];
-    if (!query || !page) continue;
+    const position = positiveFiniteNumber(row.position);
+    // A NaN position used to win the "no current row yet" slot and then fail
+    // the band filter, hiding a later in-band page for the same query.
+    if (!query || !page || position == null) continue;
 
+    const impressions = nonNegativeCount(row.impressions);
     const current = topPageByQuery.get(query);
     const isBetter =
       !current ||
-      row.position < current.position ||
-      (row.position === current.position &&
-        row.impressions > current.impressions);
+      position < current.position ||
+      (position === current.position && impressions > current.impressions);
     if (!isBetter) continue;
 
     topPageByQuery.set(query, {
       query,
       page,
-      clicks: row.clicks,
-      impressions: row.impressions,
-      position: row.position,
+      clicks: nonNegativeCount(row.clicks),
+      impressions,
+      position,
     });
   }
 

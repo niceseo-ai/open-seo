@@ -27,6 +27,41 @@ describe("sumSearchTotals", () => {
       position: 0,
     });
   });
+
+  it("drops non-finite counts so one bad row cannot make the totals NaN", () => {
+    const totals = sumSearchTotals([
+      {
+        clicks: Number.NaN,
+        impressions: 100,
+        ctr: Number.NaN,
+        position: 4,
+      },
+      {
+        clicks: 5,
+        impressions: Number.POSITIVE_INFINITY,
+        ctr: 0,
+        position: Number.NaN,
+      },
+      { clicks: 5, impressions: 100, ctr: 0.05, position: 8 },
+    ]);
+    expect(totals.clicks).toBe(10);
+    expect(totals.impressions).toBe(200);
+    expect(totals.ctr).toBeCloseTo(10 / 200);
+    expect(totals.position).toBeCloseTo(6);
+    expect(Number.isFinite(totals.ctr)).toBe(true);
+    expect(Number.isFinite(totals.position)).toBe(true);
+  });
+
+  it("ignores zero and negative positions when weighting the average", () => {
+    const totals = sumSearchTotals([
+      { clicks: 1, impressions: 100, ctr: 0.01, position: 0 },
+      { clicks: 1, impressions: 100, ctr: 0.01, position: -5 },
+      { clicks: 4, impressions: 100, ctr: 0.04, position: 10 },
+    ]);
+    expect(totals.clicks).toBe(6);
+    expect(totals.impressions).toBe(300);
+    expect(totals.position).toBeCloseTo(10);
+  });
 });
 
 describe("toDimensionRows", () => {
@@ -50,6 +85,21 @@ describe("toDimensionRows", () => {
         position: 6.2,
       },
     ]);
+  });
+
+  it("treats zero and negative positions as missing and normalizes -0 ctr", () => {
+    const rows = toDimensionRows([
+      { keys: ["zero"], clicks: 1, impressions: 10, ctr: 0.1, position: 0 },
+      {
+        keys: ["negative"],
+        clicks: 2,
+        impressions: 10,
+        ctr: Number("-0"),
+        position: -3,
+      },
+    ]);
+    expect(rows.map((row) => row.position)).toEqual([0, 0]);
+    expect(Object.is(rows[1]?.ctr, 0)).toBe(true);
   });
 });
 
@@ -110,6 +160,37 @@ describe("buildStrikingDistanceRows", () => {
       pageRow("openseo", "https://x.com/mcp", 6, 300),
     ]);
     expect(rows).toHaveLength(0);
+  });
+
+  it("does not let a zero or negative position hide an in-band page", () => {
+    const rows = buildStrikingDistanceRows([
+      pageRow("kw", "https://x.com/zero", 0, 999),
+      pageRow("kw", "https://x.com/negative", -2, 800),
+      pageRow("kw", "https://x.com/real", 8, 100),
+    ]);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        query: "kw",
+        page: "https://x.com/real",
+        position: 8,
+        impressions: 100,
+      }),
+    ]);
+  });
+
+  it("does not let a non-finite position hide an in-band page", () => {
+    const rows = buildStrikingDistanceRows([
+      pageRow("kw", "https://x.com/broken", Number.NaN, 999),
+      pageRow("kw", "https://x.com/real", 8, 100),
+    ]);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        query: "kw",
+        page: "https://x.com/real",
+        position: 8,
+        impressions: 100,
+      }),
+    ]);
   });
 
   it("collapses a query to its best-ranking page when that page is in band", () => {
