@@ -27,6 +27,30 @@ describe("sumSearchTotals", () => {
       position: 0,
     });
   });
+
+  it("drops non-finite counts so one bad row cannot make the totals NaN", () => {
+    const totals = sumSearchTotals([
+      {
+        clicks: Number.NaN,
+        impressions: 100,
+        ctr: Number.NaN,
+        position: 4,
+      },
+      {
+        clicks: 5,
+        impressions: Number.POSITIVE_INFINITY,
+        ctr: 0,
+        position: Number.NaN,
+      },
+      { clicks: 5, impressions: 100, ctr: 0.05, position: 8 },
+    ]);
+    expect(totals.clicks).toBe(10);
+    expect(totals.impressions).toBe(200);
+    expect(totals.ctr).toBeCloseTo(10 / 200);
+    expect(totals.position).toBeCloseTo(6);
+    expect(Number.isFinite(totals.ctr)).toBe(true);
+    expect(Number.isFinite(totals.position)).toBe(true);
+  });
 });
 
 describe("toDimensionRows", () => {
@@ -110,6 +134,21 @@ describe("buildStrikingDistanceRows", () => {
       pageRow("openseo", "https://x.com/mcp", 6, 300),
     ]);
     expect(rows).toHaveLength(0);
+  });
+
+  it("does not let a non-finite position hide an in-band page", () => {
+    const rows = buildStrikingDistanceRows([
+      pageRow("kw", "https://x.com/broken", Number.NaN, 999),
+      pageRow("kw", "https://x.com/real", 8, 100),
+    ]);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        query: "kw",
+        page: "https://x.com/real",
+        position: 8,
+        impressions: 100,
+      }),
+    ]);
   });
 
   it("collapses a query to its best-ranking page when that page is in band", () => {

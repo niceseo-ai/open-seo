@@ -31,4 +31,75 @@ describe("buildRankCheckResult google.com/goto wrapped results", () => {
     expect(result.position).toBe(4);
     expect(result.url).toBe("https://www.millcreekbakery.ca");
   });
+
+  it("reads a schemeless breadcrumb on www.google.com", () => {
+    const result = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "bakeries kelowna",
+        targetDomain: "millcreekbakery.ca",
+      },
+      [wrapped(4, "www.millcreekbakery.ca › Menu")],
+    );
+    // wrapped() hardcodes domain google.com; this case uses www.google.com.
+    const wwwGoogle = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "bakeries kelowna",
+        targetDomain: "www.millcreekbakery.ca:443",
+      },
+      [
+        {
+          type: "organic",
+          rank_group: 4,
+          domain: "www.google.com",
+          url: "https://www.google.com/goto?url=opaque-token",
+          breadcrumb: "www.millcreekbakery.ca › Menu",
+        },
+      ],
+    );
+    expect(result.position).toBe(4);
+    expect(result.url).toBe("https://www.millcreekbakery.ca");
+    expect(wwwGoogle.position).toBe(4);
+    expect(wwwGoogle.url).toBe("https://www.millcreekbakery.ca");
+  });
+
+  it("matches apex results when the tracked domain still has www", () => {
+    const result = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "alpha",
+        targetDomain: "www.example.com",
+      },
+      [
+        {
+          type: "organic",
+          rank_group: 4,
+          domain: "example.com.",
+          url: "https://example.com/",
+        },
+      ],
+    );
+    expect(result.position).toBe(4);
+    expect(result.url).toBe("https://example.com/");
+  });
+
+  it("does not treat a lookalike host as the tracked domain", () => {
+    const result = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "alpha",
+        targetDomain: "example.com",
+      },
+      [
+        {
+          type: "organic",
+          rank_group: 2,
+          domain: "notexample.com",
+          url: "https://notexample.com/",
+        },
+      ],
+    );
+    expect(result.position).toBeNull();
+  });
 });

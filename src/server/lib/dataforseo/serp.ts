@@ -17,6 +17,10 @@ import {
   type DataforseoApiResponse,
 } from "@/server/lib/dataforseo/envelope";
 import { AppError } from "@/server/lib/errors";
+import {
+  hostMatchesTarget,
+  organicSite,
+} from "@/server/lib/dataforseo/serpHostMatch";
 
 /** DataForSEO bills SERPs in pages of 10; depth outside 10-100 is rejected. */
 function clampSerpDepth(depth: number): number {
@@ -125,16 +129,6 @@ export interface RankCheckResult {
   serpFeatures: string[];
 }
 
-function normalizedHost(value: string): string {
-  return value.toLowerCase().replace(/^www\./, "");
-}
-
-function hostMatchesTarget(host: string, target: string): boolean {
-  const domain = normalizedHost(host);
-  const site = normalizedHost(target);
-  return domain === site || domain.endsWith(`.${site}`);
-}
-
 function referenceCitesTarget(reference: unknown, target: string): boolean {
   if (!reference || typeof reference !== "object") return false;
   const ref = reference as { domain?: unknown; url?: unknown };
@@ -176,32 +170,23 @@ function aiOverviewCitesTarget(items: SerpLiveItem[], target: string): boolean {
   return false;
 }
 
-// Since Dec 2026 DataForSEO reports organic results as domain "google.com" with
-// a google.com/goto?url=<token> link; the real site is only in breadcrumb
-// ("https://www.site.ca › page"), so unwrap it before matching the client.
-function organicSite(item: SerpLiveItem) {
-  const href = item.breadcrumb?.trim().split(/\s/)[0] ?? "";
-  if (item.domain?.toLowerCase() === "google.com" && URL.canParse(href))
-    return { domain: new URL(href).hostname, url: href };
-  return { domain: item.domain, url: item.url };
-}
-
 export function buildRankCheckResult(
   input: { keywordId: string; keyword: string; targetDomain: string },
   items: SerpLiveItem[],
 ): RankCheckResult {
-  const target = input.targetDomain.toLowerCase();
   const organicMatch = items.find((item) => {
     if (item.type !== "organic") return false;
-    const domain = organicSite(item).domain?.toLowerCase();
-    if (domain == null) return false;
-    return domain === target || domain.endsWith(`.${target}`);
+    const domain = organicSite(item).domain;
+    if (!domain) return false;
+    // Same host rules as AI Overview citations: www, a trailing dot, and a
+    // leftover :port must not hide a ranking the overview would still count.
+    return hostMatchesTarget(domain, input.targetDomain);
   });
 
   const serpFeatures = [
     ...new Set(items.map((item) => item.type).filter(Boolean)),
   ];
-  if (aiOverviewCitesTarget(items, target)) {
+  if (aiOverviewCitesTarget(items, input.targetDomain)) {
     serpFeatures.push("ai_overview_cited");
   }
 

@@ -227,6 +227,120 @@ describe("SearchOpportunityService", () => {
     );
   });
 
+  it("joins www to apex and sums landing pages that collapse to one path", async () => {
+    mocks.getPerformance.mockResolvedValue({
+      siteUrl: "https://example.com/",
+      request: {},
+      rows: [
+        {
+          keys: ["https://www.example.com/pricing/"],
+          clicks: 10,
+          impressions: 1_000,
+          ctr: 0.01,
+          position: 6,
+        },
+        {
+          keys: ["https://example.com/pricing?ref=gsc"],
+          clicks: 2,
+          impressions: 100,
+          ctr: 0.02,
+          position: 9,
+        },
+        {
+          keys: ["https://example.com/pricing"],
+          clicks: 1,
+          impressions: 50,
+          ctr: 0.02,
+          position: Number.NaN,
+        },
+      ],
+    });
+    mocks.runGa4Report.mockResolvedValue({
+      ...ga4Result,
+      rows: [
+        {
+          hostName: "example.com",
+          landingPage: "/pricing",
+          sessions: 40,
+          activeUsers: 30,
+          engagedSessions: 20,
+          engagementRate: 0.25,
+          keyEvents: 4,
+          sessionKeyEventRate: 0.05,
+          transactions: 1,
+          purchaseRevenue: 100,
+        },
+        {
+          hostName: "www.example.com",
+          landingPage: "/pricing/",
+          sessions: 60,
+          activeUsers: 50,
+          engagedSessions: 30,
+          engagementRate: 0.9,
+          keyEvents: 6,
+          sessionKeyEventRate: 0.2,
+          transactions: 1,
+          purchaseRevenue: 50,
+        },
+      ],
+      rowCount: 2,
+      totalRowCount: 2,
+    });
+
+    const result = await SearchOpportunityService.getOpportunities({
+      projectId: "project_1",
+    });
+
+    expect(result.totalCandidateRows).toBe(1);
+    expect(result.coverage.matchedRows).toBe(1);
+    expect(result.rows[0]).toMatchObject({
+      page: "https://www.example.com/pricing/",
+      normalizedPage: "example.com/pricing",
+      joinStatus: "joined",
+      clicks: 12,
+      impressions: 1_100,
+      ga4: {
+        sessions: 100,
+        activeUsers: 80,
+        engagedSessions: 50,
+        engagementRate: 0.5,
+        keyEvents: 10,
+        sessionKeyEventRate: 0.1,
+        transactions: 2,
+        purchaseRevenue: 150,
+      },
+    });
+    expect(result.rows[0]?.position).toBeCloseTo((6 * 1_000 + 9 * 100) / 1_100);
+  });
+
+  it("drops a page when any URL variant already ranks above the band", async () => {
+    mocks.getPerformance.mockResolvedValue({
+      siteUrl: "https://example.com/",
+      request: {},
+      rows: [
+        {
+          keys: ["https://www.example.com/top"],
+          clicks: 20,
+          impressions: 500,
+          ctr: 0.04,
+          position: 2,
+        },
+        {
+          keys: ["https://example.com/top/"],
+          clicks: 4,
+          impressions: 200,
+          ctr: 0.02,
+          position: 11,
+        },
+      ],
+    });
+    const result = await SearchOpportunityService.getOpportunities({
+      projectId: "project_1",
+    });
+    expect(result.totalCandidateRows).toBe(0);
+    expect(result.rows).toEqual([]);
+  });
+
   it("fails before querying GA4 when Search Console is not connected", async () => {
     mocks.getGscConnection.mockResolvedValue(null);
     await expect(
