@@ -63,8 +63,10 @@ function normalizePageKey(value: string): string | null {
       trimmed.includes("://") ? trimmed : `https://${trimmed}`,
     );
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password) return null;
     if (!url.hostname) return null;
-    let host = url.hostname.toLowerCase().replace(/\.$/, "");
+    let host = url.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!host) return null;
     if (host.startsWith("www.")) {
       const rest = host.slice(4);
       // Keep a one-label host like www.com. Only drop www from a real site.
@@ -248,12 +250,11 @@ async function getOpportunities(
     const host = typeof row.hostName === "string" ? row.hostName.trim() : "";
     const landing =
       typeof row.landingPage === "string" ? row.landingPage.trim() : "";
-    if (!host || host === "(not set)" || landing === "(not set)") {
+    if (!host || !landing || host === "(not set)" || landing === "(not set)") {
       invalidGa4Rows += 1;
       continue;
     }
-    const landingPath =
-      landing !== "" && !landing.startsWith("/") ? `/${landing}` : landing;
+    const landingPath = landing.startsWith("/") ? landing : `/${landing}`;
     const key = normalizePageKey(`${host}${landingPath}`);
     if (!key) {
       invalidGa4Rows += 1;

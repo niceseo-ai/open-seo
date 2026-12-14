@@ -27,7 +27,7 @@ vi.mock("@/server/features/ga4/services/Ga4ReportingService", () => ({
 
 type Landing = {
   hostName: string;
-  landingPage: string;
+  landingPage: string | null;
   sessions: number;
   activeUsers: number;
   engagedSessions: number;
@@ -466,6 +466,67 @@ describe("SearchOpportunityService", () => {
     expect(result.rows.some((row) => row.normalizedPage === "pricing/")).toBe(
       false,
     );
+  });
+
+  it("does not merge a blank GA4 landing page into the homepage", async () => {
+    mocks.getPerformance.mockResolvedValue(
+      gscResult([gscPage("https://example.com/", 8, 100)]),
+    );
+    mocks.runGa4Report.mockResolvedValue(
+      ga4Rows([
+        landing("example.com", "", { sessions: 77 }),
+        landing("example.com", "   ", { sessions: 88 }),
+        { ...landing("example.com", "/", { sessions: 99 }), landingPage: null },
+      ]),
+    );
+    const result = await opportunities();
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({
+      page: "https://example.com/",
+      normalizedPage: "example.com/",
+      joinStatus: "gsc_only",
+      ga4: null,
+    });
+    expect(result.coverage.matchedRows).toBe(0);
+    expect(result.coverage.unmatchedGa4Rows).toBe(3);
+    expect(result.rows.some((row) => row.ga4 !== null)).toBe(false);
+  });
+
+  it("rejects non-web, credentialed, and dot-only page URLs", async () => {
+    const rejected = [
+      "ftp://example.com/",
+      "android-app://com.example/",
+      "mailto:user@example.com",
+      "https://./",
+      "https://user:pass@example.com/pricing",
+    ];
+    mocks.getPerformance.mockResolvedValue(
+      gscResult([
+        gscPage("https://example.com/pricing", 8, 100),
+        ...rejected.map((page) => gscPage(page, 8, 40)),
+      ]),
+    );
+    mocks.runGa4Report.mockResolvedValue(
+      ga4Rows([landing("example.com", "/pricing", { sessions: 20 })]),
+    );
+    const result = await opportunities();
+    expect(
+      result.rows.find((row) => row.page === "https://example.com/pricing"),
+    ).toMatchObject({
+      normalizedPage: "example.com/pricing",
+      joinStatus: "joined",
+      impressions: 100,
+      ga4: { sessions: 20 },
+    });
+    for (const page of rejected) {
+      expect(result.rows.find((row) => row.page === page)).toMatchObject({
+        normalizedPage: null,
+        joinStatus: "gsc_only",
+        ga4: null,
+        impressions: 40,
+      });
+    }
+    expect(result.rows.some((row) => row.normalizedPage === "/")).toBe(false);
   });
 
   it("joins a multi-slash root URL on the real host", async () => {
