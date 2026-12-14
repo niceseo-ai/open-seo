@@ -32,13 +32,18 @@ export function OverviewStats({ keyword }: { keyword: KeywordResearchRow }) {
         <div className="flex items-center gap-1.5">
           <span className="text-base-content/50">CPC</span>
           <span className="font-semibold tabular-nums">
-            {keyword.cpc == null ? "-" : `$${keyword.cpc.toFixed(2)}`}
+            {keyword.cpc == null || !Number.isFinite(keyword.cpc)
+              ? "-"
+              : `$${keyword.cpc.toFixed(2)}`}
           </span>
         </div>
         <div className="flex items-center gap-1.5">
           <span className="text-base-content/50">Comp</span>
           <span className="font-semibold tabular-nums">
-            {keyword.competition == null ? "-" : keyword.competition.toFixed(2)}
+            {keyword.competition == null ||
+            !Number.isFinite(keyword.competition)
+              ? "-"
+              : keyword.competition.toFixed(2)}
           </span>
         </div>
         <IntentBadge intent={keyword.intent} />
@@ -48,7 +53,7 @@ export function OverviewStats({ keyword }: { keyword: KeywordResearchRow }) {
 }
 
 function ScoreBadge({ value }: { value: number | null }) {
-  if (value == null) return null;
+  if (value == null || !Number.isFinite(value)) return null;
 
   const tierClass = scoreTierClass(value);
 

@@ -107,7 +107,9 @@ function DomainKeywordsTableComponent({
         ),
         cell: ({ getValue }) => {
           const value = getValue();
-          return value == null ? "-" : `$${value.toFixed(2)}`;
+          return value == null || !Number.isFinite(value)
+            ? "-"
+            : `$${value.toFixed(2)}`;
         },
       }),
       keywordColumnHelper.display({

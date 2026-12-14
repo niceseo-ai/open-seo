@@ -40,7 +40,7 @@ export function toSavedKeywordSort(
 }
 
 export function formatSavedKeywordNumber(value: number | null | undefined) {
-  if (value == null) return "-";
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
   return new Intl.NumberFormat().format(value);
 }
 

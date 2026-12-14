@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { truncateMiddle } from "./backlinksPageUtils";
+import {
+  formatDecimal,
+  formatNumber,
+  truncateMiddle,
+} from "./backlinksPageUtils";
 
 describe("truncateMiddle", () => {
   it("returns the value unchanged when it already fits", () => {
@@ -23,6 +27,15 @@ describe("truncateMiddle", () => {
     expect(truncateMiddle("/very/long/path/segment/here", 12)).toBe(
       "/ver...here",
     );
+  });
+
+  it("hides NaN and Infinity instead of printing them or throwing", () => {
+    expect(formatNumber(Number.NaN)).toBe("-");
+    expect(formatNumber(Number.POSITIVE_INFINITY)).toBe("-");
+    expect(formatDecimal(Number.NaN)).toBe("-");
+    expect(formatDecimal(Number.POSITIVE_INFINITY)).toBe("-");
+    expect(formatDecimal(12.34)).toBe("12.3");
+    expect(formatNumber(12)).toBe(new Intl.NumberFormat().format(12));
   });
 
   it("head-truncates when there is no room for both sides", () => {

@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- Already past the limit on agency-platform. This edit only hardens the page URL link. */
 import { useMemo, useState } from "react";
 import {
   createColumnHelper,
@@ -11,6 +12,7 @@ import {
   useAppTable,
 } from "@/client/components/table/AppDataTable";
 import { SortableHeader } from "@/client/components/table/SortableHeader";
+import { getSafeExternalUrl } from "@/client/lib/safeUrl";
 import {
   extractHostname,
   extractPathname,
@@ -191,14 +193,25 @@ function buildPagesColumns({
       header: ({ column }) => <SortableHeader column={column} label="URL" />,
       cell: ({ getValue }) => {
         const url = getValue();
+        const href = getSafeExternalUrl(url);
+        const label = (
+          <span className="truncate">{displayPath(url, canonicalHost)}</span>
+        );
+        if (!href) {
+          return (
+            <span className="inline-flex items-center gap-1 text-xs text-base-content/70">
+              {label}
+            </span>
+          );
+        }
         return (
           <a
-            href={url}
+            href={href}
             target="_blank"
             rel="noopener noreferrer"
             className="link link-primary inline-flex items-center gap-1 text-xs"
           >
-            <span className="truncate">{displayPath(url, canonicalHost)}</span>
+            {label}
             <ExternalLink className="size-3 shrink-0" />
           </a>
         );

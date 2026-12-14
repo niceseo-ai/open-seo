@@ -1,6 +1,11 @@
 import { useMemo } from "react";
 import { toast } from "sonner";
-import { buildCsv, type CsvValue, downloadCsv } from "@/client/lib/csv";
+import {
+  buildCsv,
+  csvFixed,
+  type CsvValue,
+  downloadCsv,
+} from "@/client/lib/csv";
 import { getStandardErrorMessage } from "@/client/lib/error-messages";
 import { captureClientEvent } from "@/client/lib/posthog";
 import type { KeywordResearchRow } from "@/types/keywords";
@@ -169,7 +174,7 @@ export function downloadKeywordResearchCsv(rows: CsvValue[][]) {
   const csvRows = rows.map((row) =>
     row.map((cell, idx) =>
       (idx === 2 || idx === 3) && typeof cell === "number"
-        ? cell.toFixed(2)
+        ? csvFixed(cell, 2)
         : cell,
     ),
   );

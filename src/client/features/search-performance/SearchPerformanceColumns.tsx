@@ -1,6 +1,7 @@
 import { createColumnHelper, type ColumnDef } from "@tanstack/react-table";
 import type { MutableRefObject } from "react";
 import { makeSelectionColumn } from "@/client/components/table/AppDataTable";
+import { getSafeExternalUrl } from "@/client/lib/safeUrl";
 import { SortableHeader } from "@/client/components/table/SortableHeader";
 import type { SelectionAnchor } from "@/client/components/table/tableSelection";
 import type {
@@ -22,14 +23,17 @@ type StrikingRow = Report["strikingDistance"][number];
 const numberFormat = new Intl.NumberFormat("en-US");
 
 export function formatCount(value: number): string {
+  if (!Number.isFinite(value)) return "-";
   return numberFormat.format(Math.round(value));
 }
 
 export function formatCtr(value: number): string {
+  if (!Number.isFinite(value)) return "-";
   return `${(value * 100).toFixed(1)}%`;
 }
 
 export function formatPosition(value: number): string {
+  if (!Number.isFinite(value)) return "-";
   return value.toFixed(1);
 }
 
@@ -86,6 +90,28 @@ export function buildDimensionColumns(
 
 const strikingHelper = createColumnHelper<StrikingRow>();
 
+export function StrikingPageCell({ page }: { page: string }) {
+  const href = getSafeExternalUrl(page);
+  if (!href) {
+    return (
+      <span className="block max-w-sm truncate" title={page}>
+        {page}
+      </span>
+    );
+  }
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="link link-hover block max-w-sm truncate"
+      title={page}
+    >
+      {page}
+    </a>
+  );
+}
+
 export function buildStrikingColumns(
   anchorRef: MutableRefObject<SelectionAnchor | null>,
 ): ColumnDef<StrikingRow>[] {
@@ -103,24 +129,7 @@ export function buildStrikingColumns(
     strikingHelper.accessor("page", {
       enableSorting: false,
       header: () => "Page",
-      // GSC page keys are canonical http(s) URLs of the verified property;
-      // the scheme check is defense-in-depth before rendering an href.
-      cell: ({ getValue }) =>
-        /^https?:\/\//.test(getValue()) ? (
-          <a
-            href={getValue()}
-            target="_blank"
-            rel="noreferrer"
-            className="link link-hover block max-w-sm truncate"
-            title={getValue()}
-          >
-            {getValue()}
-          </a>
-        ) : (
-          <span className="block max-w-sm truncate" title={getValue()}>
-            {getValue()}
-          </span>
-        ),
+      cell: ({ getValue }) => <StrikingPageCell page={getValue()} />,
     }),
     strikingHelper.accessor("impressions", {
       header: ({ column }) => (
