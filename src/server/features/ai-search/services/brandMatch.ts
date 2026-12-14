@@ -1,3 +1,5 @@
+import { parse as parseTld } from "tldts";
+
 /**
  * Brand mention matching for AI-visibility scoring.
  *
@@ -39,10 +41,7 @@ export function brandMentionRegex(brand: string): RegExp | null {
   return new RegExp(`(?<![${ALNUM}])${body}(?![${ALNUM}])`, "iu");
 }
 
-export function textMentionsBrand(
-  text: string,
-  brand: string | null,
-): boolean {
+export function textMentionsBrand(text: string, brand: string | null): boolean {
   if (!brand) return false;
   const pattern = brandMentionRegex(brand);
   if (!pattern) return false;
@@ -50,10 +49,36 @@ export function textMentionsBrand(
 }
 
 /**
+ * Hostname labels that can identify the brand's own site: every subdomain
+ * label except `www`, plus the registrable label (`blineelectric` in
+ * `shop.blineelectric.ca`). The public suffix is left out, so a brand is not
+ * credited for merely sharing a TLD (`about.google` is not "Google", and
+ * `client.blogspot.com` is not "Blogspot").
+ */
+function brandHostLabels(url: string): string[] {
+  let hostname: string;
+  try {
+    hostname = new URL(url).hostname;
+  } catch {
+    return [];
+  }
+  const parsed = parseTld(hostname, { allowPrivateDomains: true });
+  return [parsed.subdomain, parsed.domainWithoutSuffix]
+    .filter((part): part is string => Boolean(part))
+    .flatMap((part) => part.split("."))
+    .map((label) => label.toLowerCase().replace(/[^a-z0-9]/g, ""))
+    .filter((label) => label.length > 0 && label !== "www");
+}
+
+/**
  * A citation counts as the brand's when the brand appears in its title, or
- * when the brand's tokens run together in the hostname (`blineelectric.ca`
- * for "B-Line Electric"). Kept separate from text matching because URLs have
- * no spaces to tolerate.
+ * when the brand's tokens run together as one whole hostname label
+ * (`blineelectric.ca` or `b-line-electric.co.uk` for "B-Line Electric").
+ * Kept separate from text matching because URLs have no spaces to tolerate.
+ *
+ * The label must be the whole label. A path, query, or longer name that only
+ * contains those tokens (`news.example/b-line-electric`, `blineelectric.ca`
+ * for "Line Electric") is a different site and must not count as a mention.
  */
 export function citationMatchesBrand(
   url: string,
@@ -61,11 +86,13 @@ export function citationMatchesBrand(
   brand: string | null,
 ): boolean {
   if (!brand) return false;
-  if (textMentionsBrand(`${title ?? ""}`, brand)) return true;
+  if (textMentionsBrand(title ?? "", brand)) return true;
 
   const tokens = brandTokens(brand);
   if (tokens.length === 0) return false;
-  const host = url.toLowerCase().replace(/[^a-z0-9]/g, "");
   const joined = tokens.join("").toLowerCase();
-  return joined.length >= 6 && host.includes(joined);
+  // Short brands collide with ordinary labels ("klean.co"). Title matching
+  // still covers those; the hostname check needs a distinctive label.
+  if (joined.length < 6) return false;
+  return brandHostLabels(url).some((label) => label === joined);
 }

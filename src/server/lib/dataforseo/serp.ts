@@ -16,11 +16,11 @@ import {
   parseTaskItems,
   type DataforseoApiResponse,
 } from "@/server/lib/dataforseo/envelope";
-import { AppError } from "@/server/lib/errors";
 import {
   hostMatchesTarget,
   organicSite,
-} from "@/server/lib/dataforseo/serpHostMatch";
+} from "@/server/lib/dataforseo/serp-host";
+import { AppError } from "@/server/lib/errors";
 
 /** DataForSEO bills SERPs in pages of 10; depth outside 10-100 is rejected. */
 function clampSerpDepth(depth: number): number {
@@ -174,19 +174,18 @@ export function buildRankCheckResult(
   input: { keywordId: string; keyword: string; targetDomain: string },
   items: SerpLiveItem[],
 ): RankCheckResult {
+  const target = input.targetDomain.toLowerCase();
   const organicMatch = items.find((item) => {
     if (item.type !== "organic") return false;
     const domain = organicSite(item).domain;
     if (!domain) return false;
-    // Same host rules as AI Overview citations: www, a trailing dot, and a
-    // leftover :port must not hide a ranking the overview would still count.
-    return hostMatchesTarget(domain, input.targetDomain);
+    return hostMatchesTarget(domain, target);
   });
 
   const serpFeatures = [
     ...new Set(items.map((item) => item.type).filter(Boolean)),
   ];
-  if (aiOverviewCitesTarget(items, input.targetDomain)) {
+  if (aiOverviewCitesTarget(items, target)) {
     serpFeatures.push("ai_overview_cited");
   }
 

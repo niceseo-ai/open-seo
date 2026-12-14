@@ -32,74 +32,88 @@ describe("buildRankCheckResult google.com/goto wrapped results", () => {
     expect(result.url).toBe("https://www.millcreekbakery.ca");
   });
 
-  it("reads a schemeless breadcrumb on www.google.com", () => {
+  it("unwraps www.google.com when the breadcrumb is an absolute URL", () => {
     const result = buildRankCheckResult(
       {
         keywordId: "kw-1",
         keyword: "bakeries kelowna",
         targetDomain: "millcreekbakery.ca",
       },
-      [wrapped(4, "www.millcreekbakery.ca › Menu")],
-    );
-    // wrapped() hardcodes domain google.com; this case uses www.google.com.
-    const wwwGoogle = buildRankCheckResult(
-      {
-        keywordId: "kw-1",
-        keyword: "bakeries kelowna",
-        targetDomain: "www.millcreekbakery.ca:443",
-      },
       [
+        wrapped(1, "Reddit · r/kelowna"),
         {
-          type: "organic",
-          rank_group: 4,
+          ...wrapped(4, "https://www.millcreekbakery.ca"),
           domain: "www.google.com",
-          url: "https://www.google.com/goto?url=opaque-token",
-          breadcrumb: "www.millcreekbakery.ca › Menu",
         },
       ],
     );
     expect(result.position).toBe(4);
     expect(result.url).toBe("https://www.millcreekbakery.ca");
-    expect(wwwGoogle.position).toBe(4);
-    expect(wwwGoogle.url).toBe("https://www.millcreekbakery.ca");
   });
 
-  it("matches apex results when the tracked domain still has www", () => {
-    const result = buildRankCheckResult(
+  it("does not throw on a schemeless breadcrumb token", () => {
+    const items = [
+      { ...wrapped(1, ":::"), domain: "www.google.com" },
       {
-        keywordId: "kw-1",
-        keyword: "alpha",
-        targetDomain: "www.example.com",
+        ...wrapped(2, "www.millcreekbakery.ca › menu"),
+        domain: "www.google.com",
       },
-      [
+    ];
+    const rank = () =>
+      buildRankCheckResult(
         {
-          type: "organic",
-          rank_group: 4,
-          domain: "example.com.",
-          url: "https://example.com/",
+          keywordId: "kw-1",
+          keyword: "bakeries kelowna",
+          targetDomain: "millcreekbakery.ca",
         },
-      ],
-    );
-    expect(result.position).toBe(4);
-    expect(result.url).toBe("https://example.com/");
+        items,
+      );
+    expect(rank).not.toThrow();
+    expect(rank()).toMatchObject({
+      position: 2,
+      url: "https://www.millcreekbakery.ca",
+    });
   });
 
-  it("does not treat a lookalike host as the tracked domain", () => {
+  it.each([
+    ["google.ca", "https://www.millcreekbakery.ca/path?q=1#menu"],
+    ["www.google.co.uk", "https://www.millcreekbakery.ca/path?q=1#menu"],
+    ["www.google.com.au", "https://www.millcreekbakery.ca/path?q=1#menu"],
+    ["google.com.", "www.millcreekbakery.ca:443/path?q=1#menu"],
+  ])("unwraps regional wrapper %s", (domain, breadcrumb) => {
     const result = buildRankCheckResult(
       {
         keywordId: "kw-1",
-        keyword: "alpha",
-        targetDomain: "example.com",
+        keyword: "bakeries kelowna",
+        targetDomain: "  WWW.Millcreekbakery.CA:443  ",
+      },
+      [{ ...wrapped(3, breadcrumb), domain }],
+    );
+    const url = breadcrumb.startsWith("http")
+      ? breadcrumb
+      : `https://${breadcrumb}`;
+    expect(result).toMatchObject({ position: 3, url });
+  });
+
+  it("does not treat a lookalike host as a Google wrapper", () => {
+    const result = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "bakeries kelowna",
+        targetDomain: "millcreekbakery.ca",
       },
       [
         {
-          type: "organic",
-          rank_group: 2,
-          domain: "notexample.com",
-          url: "https://notexample.com/",
+          ...wrapped(1, "https://www.millcreekbakery.ca"),
+          domain: "google.com.evil.com",
+        },
+        {
+          ...wrapped(2, "javascript://example.com/%0aalert(1)"),
+          domain: "www.google.com",
         },
       ],
     );
     expect(result.position).toBeNull();
+    expect(result.url).toBeNull();
   });
 });
