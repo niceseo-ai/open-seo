@@ -145,7 +145,9 @@ async function fetchAutoRows(
         }
         continue;
       }
-      if (accumulatedRows.length >= input.resultLimit) break;
+      // Keep scanning this source. A later copy of a keyword already kept can
+      // still fill in metrics, without admitting a new row past resultLimit.
+      if (accumulatedRows.length >= input.resultLimit) continue;
       indexByKeyword.set(row.keyword, accumulatedRows.length);
       accumulatedRows.push(row);
     }
@@ -273,15 +275,28 @@ async function buildResearchCacheKey(
   });
 }
 
+// Cap concurrent D1 upserts. One rejection must not cancel the rest of the batch.
+const PERSIST_UPSERT_BATCH_SIZE = 100;
+
 function persistRows(
   input: ResolvedResearchKeywordsInput,
   rows: EnrichedKeyword[],
 ) {
+  if (rows.length === 0) return;
+
   // waitUntil, not void: workerd cancels unregistered pending I/O once the
   // response is sent, so a fire-and-forget upsert never lands the metrics.
-  waitUntil(
-    Promise.all(
-      rows.map((row) =>
+  waitUntil(persistMetricChunks(input, rows));
+}
+
+async function persistMetricChunks(
+  input: ResolvedResearchKeywordsInput,
+  rows: EnrichedKeyword[],
+) {
+  for (let index = 0; index < rows.length; index += PERSIST_UPSERT_BATCH_SIZE) {
+    const chunk = rows.slice(index, index + PERSIST_UPSERT_BATCH_SIZE);
+    const settled = await Promise.allSettled(
+      chunk.map((row) =>
         KeywordResearchRepository.upsertKeywordMetric({
           projectId: input.projectId,
           keyword: row.keyword,
@@ -295,10 +310,16 @@ function persistRows(
           monthlySearchesJson: JSON.stringify(row.trend),
         }),
       ),
-    ).catch((error) => {
-      console.error("keywords.research.persist-metrics failed:", error);
-    }),
-  );
+    );
+    for (const [offset, result] of settled.entries()) {
+      if (result.status !== "rejected") continue;
+      console.error(
+        "keywords.research.persist-metrics failed:",
+        chunk[offset]?.keyword,
+        result.reason,
+      );
+    }
+  }
 }
 
 export async function research(

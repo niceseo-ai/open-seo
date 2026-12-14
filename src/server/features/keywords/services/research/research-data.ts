@@ -13,8 +13,40 @@ import {
 } from "./helpers";
 import type { KeywordSource } from "./selection";
 
-function finiteOrNull(value: number | null | undefined): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
+function nonNegativeFiniteOrNull(
+  value: number | null | undefined,
+): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
+function boundedOrNull(
+  value: number | null | undefined,
+  max: number,
+): number | null {
+  const finite = nonNegativeFiniteOrNull(value);
+  if (finite == null || finite > max) return null;
+  return finite;
+}
+
+function mapTrend(
+  entries:
+    | ReadonlyArray<{
+        year?: number | null;
+        month?: number | null;
+        search_volume?: number | null;
+      }>
+    | null
+    | undefined,
+) {
+  return (entries ?? []).map((entry) => ({
+    // `??` on the raw value keeps NaN/Infinity (they are not nullish), and
+    // JSON.stringify turns those into null in the cached payload.
+    year: nonNegativeFiniteOrNull(entry.year) ?? 0,
+    month: nonNegativeFiniteOrNull(entry.month) ?? 0,
+    searchVolume: nonNegativeFiniteOrNull(entry.search_volume) ?? 0,
+  }));
 }
 
 type FetchResearchRowsParams = {
@@ -44,27 +76,24 @@ export function mapKeywordDataItems(
 
     // The clickstream-normalized block only exists when the caller opted into
     // clickstream data (it doubles the request cost); prefer it when present.
-    // `0` is a real volume — a truthiness check would drop the paid block and
-    // show the unrefined volume (or null) instead.
+    // `0` is a real volume. A missing, negative, or non-finite volume falls
+    // back to the unrefined block.
     const clickstreamInfo = item.keyword_info_normalized_with_clickstream;
-    const clickstreamVolume = clickstreamInfo?.search_volume;
-    const usesClickstream =
-      typeof clickstreamVolume === "number" &&
-      Number.isFinite(clickstreamVolume);
+    const clickstreamVolume = nonNegativeFiniteOrNull(
+      clickstreamInfo?.search_volume,
+    );
+    const usesClickstream = clickstreamVolume != null;
     const keywordInfo = usesClickstream ? clickstreamInfo : item.keyword_info;
 
     const mapped: EnrichedKeyword = {
       keyword: normalized,
-      searchVolume: finiteOrNull(keywordInfo?.search_volume),
-      trend: (keywordInfo?.monthly_searches ?? []).map((entry) => ({
-        year: entry.year ?? 0,
-        month: entry.month ?? 0,
-        searchVolume: finiteOrNull(entry.search_volume) ?? 0,
-      })),
-      cpc: finiteOrNull(item.keyword_info?.cpc),
-      competition: finiteOrNull(item.keyword_info?.competition),
-      keywordDifficulty: finiteOrNull(
+      searchVolume: nonNegativeFiniteOrNull(keywordInfo?.search_volume),
+      trend: mapTrend(keywordInfo?.monthly_searches),
+      cpc: nonNegativeFiniteOrNull(item.keyword_info?.cpc),
+      competition: boundedOrNull(item.keyword_info?.competition, 1),
+      keywordDifficulty: boundedOrNull(
         item.keyword_properties?.keyword_difficulty,
+        100,
       ),
       intent: normalizeIntent(item.search_intent_info?.main_intent),
     };
@@ -98,20 +127,13 @@ export function mapAdsKeywordItems(
     const normalized = normalizeKeyword(keyword);
     if (!normalized) continue;
 
+    const competitionIndex = boundedOrNull(item.competition_index, 100);
     const mapped: EnrichedKeyword = {
       keyword: normalized,
-      searchVolume: finiteOrNull(item.search_volume),
-      trend: (item.monthly_searches ?? []).map((entry) => ({
-        year: entry.year ?? 0,
-        month: entry.month ?? 0,
-        searchVolume: finiteOrNull(entry.search_volume) ?? 0,
-      })),
-      cpc: finiteOrNull(item.cpc),
-      competition:
-        typeof item.competition_index === "number" &&
-        Number.isFinite(item.competition_index)
-          ? item.competition_index / 100
-          : null,
+      searchVolume: nonNegativeFiniteOrNull(item.search_volume),
+      trend: mapTrend(item.monthly_searches),
+      cpc: nonNegativeFiniteOrNull(item.cpc),
+      competition: competitionIndex == null ? null : competitionIndex / 100,
       keywordDifficulty: null,
       intent: "unknown",
     };

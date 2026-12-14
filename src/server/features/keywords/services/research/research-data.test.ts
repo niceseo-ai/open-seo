@@ -99,6 +99,43 @@ describe("mapAdsKeywordItems", () => {
     expect(rows[0]?.searchVolume).toBe(5);
     expect(rows[0]?.competition).toBeNull();
   });
+
+  it("drops negative metrics, out-of-range indexes, and non-finite trend points", () => {
+    const rows = mapAdsKeywordItems([
+      adsItem({
+        keyword: "bad ads",
+        search_volume: -20,
+        cpc: -0.4,
+        competition_index: 140,
+        monthly_searches: [
+          new MonthlySearchesInfo({
+            year: Number.NaN,
+            month: Number.POSITIVE_INFINITY,
+            search_volume: Number.NEGATIVE_INFINITY,
+          }),
+        ],
+      }),
+      adsItem({
+        keyword: "low index",
+        search_volume: 10,
+        cpc: 0,
+        competition_index: -1,
+      }),
+    ]);
+
+    expect(rows[0]).toMatchObject({
+      searchVolume: null,
+      cpc: null,
+      competition: null,
+      trend: [{ year: 0, month: 0, searchVolume: 0 }],
+    });
+    expect(JSON.stringify(rows[0]?.trend)).not.toContain("null");
+    expect(rows[1]).toMatchObject({
+      searchVolume: 10,
+      cpc: 0,
+      competition: null,
+    });
+  });
 });
 
 const labsItem = (data: ConstructorParameters<typeof KeywordDataInfo>[0]) =>
@@ -224,5 +261,70 @@ describe("mapKeywordDataItems", () => {
       keywordDifficulty: 15,
       intent: "commercial",
     });
+  });
+
+  it("drops negative volumes and out-of-range scores, and keeps finite trend dates", () => {
+    const rows = mapKeywordDataItems([
+      labsItem({
+        keyword: "paid fallback",
+        keyword_info: new KeywordInfo({
+          search_volume: 40,
+          cpc: -2,
+          competition: 1.4,
+          monthly_searches: [
+            new MonthlySearchesInfo({
+              year: 2024,
+              month: 3,
+              search_volume: 40,
+            }),
+          ],
+        }),
+        keyword_info_normalized_with_clickstream:
+          new KeywordInfoNormalizedWithInfo({
+            search_volume: -3,
+            monthly_searches: [
+              new MonthlySearchesInfo({
+                year: 1999,
+                month: 1,
+                search_volume: 1,
+              }),
+            ],
+          }),
+        keyword_properties: new KeywordProperties({ keyword_difficulty: 101 }),
+      }),
+      labsItem({
+        keyword: "negative volume",
+        keyword_info: new KeywordInfo({
+          search_volume: -10,
+          cpc: -1,
+          competition: -0.2,
+          monthly_searches: [
+            new MonthlySearchesInfo({
+              year: Number.NaN,
+              month: Number.NEGATIVE_INFINITY,
+              search_volume: Number.NaN,
+            }),
+          ],
+        }),
+        keyword_properties: new KeywordProperties({ keyword_difficulty: -4 }),
+      }),
+    ]);
+
+    expect(rows[0]).toMatchObject({
+      keyword: "paid fallback",
+      searchVolume: 40,
+      trend: [{ year: 2024, month: 3, searchVolume: 40 }],
+      cpc: null,
+      competition: null,
+      keywordDifficulty: null,
+    });
+    expect(rows[1]).toMatchObject({
+      searchVolume: null,
+      cpc: null,
+      competition: null,
+      keywordDifficulty: null,
+      trend: [{ year: 0, month: 0, searchVolume: 0 }],
+    });
+    expect(JSON.stringify(rows[1]?.trend)).not.toContain("null");
   });
 });

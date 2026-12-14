@@ -21,7 +21,7 @@ function mergeMetricRow(
   incoming: KeywordMetricRow,
 ): KeywordMetricRow {
   const intent =
-    current.intent && current.intent !== "unknown"
+    normalizeIntent(current.intent) !== "unknown"
       ? current.intent
       : (incoming.intent ?? current.intent);
   return {
