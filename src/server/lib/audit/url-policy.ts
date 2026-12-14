@@ -26,9 +26,9 @@ function normalizeHost(hostname: string): string {
   if (host.includes("%")) {
     host = host.split("%", 1)[0];
   }
-  if (host.endsWith(".")) {
-    host = host.slice(0, -1);
-  }
+  // One replace drops every trailing dot, so `metadata.google.internal..`
+  // cannot sneak past the blocked-host set.
+  host = host.replace(/\.+$/, "");
   return host;
 }
 
@@ -54,6 +54,16 @@ function isPrivateIpv4(host: string): boolean {
   if (a === 198 && (b === 18 || b === 19)) return true;
   if (a >= 224) return true;
   return false;
+}
+
+/** Four decimal octets in 0..255. `"0"` is allowed; `"0177"` and `"00"` are not. */
+function isCanonicalIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((part) => {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return false;
+    return Number(part) <= 255;
+  });
 }
 
 /** Expand an IPv6 literal to its 8 16-bit groups, or null when malformed. */
@@ -155,13 +165,29 @@ function isDnsJsonResponse(value: unknown): value is DnsJsonResponse {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isDnsJsonAnswer(value: unknown): value is DnsJsonAnswer {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
+function isDnsJsonAnswerArray(value: unknown): value is DnsJsonAnswer[] {
+  return isUnknownArray(value) && value.every((item) => isDnsJsonAnswer(item));
+}
+
 /**
- * True only for a parsed public IP. Hostnames, junk, and private or reserved
+ * True only for a parsed public IP. Hostnames, junk, non-canonical IPv4
+ * (leading zeros or octets outside 0..255), and private or reserved
  * addresses are not proof the name is safe to fetch.
  */
 function isProvenPublicAddress(address: string): boolean {
   const host = normalizeHost(address);
   if (!isIpLiteral(host)) return false;
+  // `Number("0177")` is 177 and `Number("999")` is out of range, but neither
+  // is treated as private. Reject them here so they cannot count as public.
+  if (!host.includes(":") && !isCanonicalIpv4(host)) return false;
   return !isBlockedIpAddress(host);
 }
 
@@ -178,6 +204,8 @@ async function resolveAddressRecords(
   );
 
   if (!response.ok) {
+    // Drop the unread body so a 429/500/503 cannot hold a Workers subrequest slot.
+    await response.body?.cancel().catch(() => {});
     throw new Error(`DoH ${type} lookup failed: HTTP ${response.status}`);
   }
 
@@ -197,11 +225,23 @@ async function resolveAddressRecords(
   if (parsed.Status !== 0) {
     throw new Error(`DoH ${type} lookup failed: DNS status ${parsed.Status}`);
   }
-  if (!Array.isArray(parsed.Answer)) return [];
+  // A missing Answer is an empty family. A present non-array is corrupt.
+  const rawAnswers: unknown = parsed.Answer;
+  let answers: DnsJsonAnswer[];
+  if (rawAnswers === undefined) {
+    answers = [];
+  } else if (isDnsJsonAnswerArray(rawAnswers)) {
+    answers = rawAnswers;
+  } else {
+    throw new Error(`DoH ${type} lookup failed: malformed Answer`);
+  }
 
-  for (const answer of parsed.Answer) {
-    if (answer.type !== 5 || typeof answer.data !== "string") continue;
-    // isBlockedHost lowercases and strips one trailing dot, then applies the
+  for (const answer of answers) {
+    if (answer.type !== 5) continue;
+    if (typeof answer.data !== "string" || answer.data.length === 0) {
+      throw new Error(`DoH ${type} lookup failed: malformed CNAME`);
+    }
+    // isBlockedHost lowercases and strips trailing dots, then applies the
     // blocked-host and private-IP checks. A blocked CNAME fails the lookup
     // even when this answer also carries a public A or AAAA record.
     if (isBlockedHost(answer.data)) {
@@ -210,10 +250,12 @@ async function resolveAddressRecords(
   }
 
   const expectedType = type === "A" ? 1 : 28;
-  return parsed.Answer.filter(
-    (answer): answer is Required<Pick<DnsJsonAnswer, "data" | "type">> =>
-      answer.type === expectedType && typeof answer.data === "string",
-  ).map((answer) => normalizeHost(answer.data));
+  return answers
+    .filter(
+      (answer): answer is Required<Pick<DnsJsonAnswer, "data" | "type">> =>
+        answer.type === expectedType && typeof answer.data === "string",
+    )
+    .map((answer) => normalizeHost(answer.data));
 }
 
 /** Resolves a hostname to its A/AAAA addresses. Injectable so tests stay offline. */
@@ -222,9 +264,10 @@ type ResolveHostIps = (hostname: string) => Promise<string[]>;
 /**
  * Default resolver: DNS-over-HTTPS via fetch, so it works on Cloudflare
  * Workers and Node alike (no node:dns). Both A and AAAA must answer. A
- * transport failure, abort, non-OK HTTP status, malformed JSON, blocked
- * CNAME, or any DNS status other than NOERROR fails the lookup. Only a
- * genuine NOERROR empty family counts as "no address" for that family.
+ * transport failure, abort, non-OK HTTP status, malformed JSON, a non-array
+ * Answer, a non-string or empty CNAME, a blocked CNAME, or any DNS status
+ * other than NOERROR fails the lookup. Only a genuine NOERROR empty family
+ * counts as "no address" for that family.
  */
 const resolveHostIpsViaDoh: ResolveHostIps = async (hostname) =>
   (

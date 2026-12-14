@@ -153,4 +153,135 @@ describe("normalizeAndValidateStartUrl DoH fail-closed", () => {
       normalizeAndValidateStartUrl("https://www.example.com/"),
     ).resolves.toBe("https://www.example.com/");
   });
+
+  it("allows an IPv6-only name when A is empty NOERROR and AAAA is public", async () => {
+    stubDoh((recordType) =>
+      recordType === "A"
+        ? jsonResponse({ Status: 0, Answer: [] })
+        : jsonResponse({
+            Status: 0,
+            Answer: [{ type: 28, data: "2606:4700:4700::1111" }],
+          }),
+    );
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).resolves.toBe("https://example.com/");
+  });
+
+  it("allows an IPv6-only name when the A Answer field is omitted", async () => {
+    stubDoh((recordType) =>
+      recordType === "A"
+        ? jsonResponse({ Status: 0 })
+        : jsonResponse({
+            Status: 0,
+            Answer: [{ type: 28, data: "2606:4700:4700::1111" }],
+          }),
+    );
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).resolves.toBe("https://example.com/");
+  });
+
+  it("allows a canonical IPv4 octet of 0", async () => {
+    stubDoh((recordType) =>
+      recordType === "A"
+        ? jsonResponse({ Status: 0, Answer: [{ type: 1, data: "1.0.0.1" }] })
+        : jsonResponse({ Status: 0, Answer: [address("AAAA")] }),
+    );
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).resolves.toBe("https://example.com/");
+  });
+
+  it("blocks a private A record even when AAAA is public", async () => {
+    stubDoh((recordType) =>
+      recordType === "A"
+        ? jsonResponse({ Status: 0, Answer: [{ type: 1, data: "127.0.0.1" }] })
+        : jsonResponse({ Status: 0, Answer: [address("AAAA")] }),
+    );
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).rejects.toMatchObject(blocked);
+  });
+
+  it.each([
+    "::ffff:127.0.0.1",
+    "METADATA.GOOGLE.INTERNAL.",
+    "metadata.google.internal..",
+  ])("fails closed on a CNAME to %s", async (target) => {
+    stubDoh((recordType) =>
+      jsonResponse({
+        Status: 0,
+        Answer: [{ type: 5, data: target }, address(recordType)],
+      }),
+    );
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).rejects.toMatchObject(blocked);
+  });
+
+  it("cancels the unread DoH body when the status is not OK", async () => {
+    const cancels: Array<ReturnType<typeof vi.spyOn>> = [];
+    stubDoh(() => {
+      const response = new Response("rate limited", { status: 429 });
+      if (response.body) {
+        cancels.push(vi.spyOn(response.body, "cancel"));
+      }
+      return Promise.resolve(response);
+    });
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).rejects.toMatchObject(blocked);
+    expect(cancels).toHaveLength(2);
+    for (const cancel of cancels) {
+      expect(cancel).toHaveBeenCalled();
+    }
+  });
+
+  it.each(["999.999.999.999", "256.0.0.1", "0177.0.0.1"])(
+    "rejects non-canonical IPv4 %s",
+    async (ip) => {
+      stubDoh((recordType) =>
+        recordType === "A"
+          ? jsonResponse({ Status: 0, Answer: [{ type: 1, data: ip }] })
+          : jsonResponse({ Status: 0, Answer: [address("AAAA")] }),
+      );
+      await expect(
+        normalizeAndValidateStartUrl("https://example.com/"),
+      ).rejects.toMatchObject(blocked);
+    },
+  );
+
+  it.each([
+    ["a string", "corrupt"],
+    ["null", null],
+  ])("fails closed when Answer is %s", async (_label, answer) => {
+    stubDoh((recordType) =>
+      recordType === "A"
+        ? jsonResponse({ Status: 0, Answer: answer })
+        : jsonResponse({ Status: 0, Answer: [address("AAAA")] }),
+    );
+    await expect(
+      normalizeAndValidateStartUrl("https://example.com/"),
+    ).rejects.toMatchObject(blocked);
+  });
+
+  it.each([
+    ["null", null],
+    ["a number", 5],
+    ["empty", ""],
+  ])(
+    "fails closed when CNAME data is %s even with a public address",
+    async (_label, data) => {
+      stubDoh((recordType) =>
+        jsonResponse({
+          Status: 0,
+          Answer: [{ type: 5, data }, address(recordType)],
+        }),
+      );
+      await expect(
+        normalizeAndValidateStartUrl("https://example.com/"),
+      ).rejects.toMatchObject(blocked);
+    },
+  );
 });
