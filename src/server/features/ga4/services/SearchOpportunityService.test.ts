@@ -305,12 +305,71 @@ describe("SearchOpportunityService", () => {
         engagedSessions: 50,
         engagementRate: 0.5,
         keyEvents: 10,
-        sessionKeyEventRate: 0.1,
+        // (40 * 0.05 + 60 * 0.2) / 100. Not keyEvents / sessions (0.1).
+        sessionKeyEventRate: 0.14,
         transactions: 2,
         purchaseRevenue: 150,
       },
     });
     expect(result.rows[0]?.position).toBeCloseTo((6 * 1_000 + 9 * 100) / 1_100);
+  });
+
+  it("keeps a merged key event rate at or below 1 when events exceed sessions", async () => {
+    mocks.getPerformance.mockResolvedValue({
+      siteUrl: "https://example.com/",
+      request: {},
+      rows: [
+        {
+          keys: ["https://example.com/pricing"],
+          clicks: 4,
+          impressions: 200,
+          ctr: 0.02,
+          position: 8,
+        },
+      ],
+    });
+    mocks.runGa4Report.mockResolvedValue({
+      ...ga4Result,
+      rows: [
+        {
+          hostName: "example.com",
+          landingPage: "/pricing",
+          sessions: 10,
+          activeUsers: 8,
+          engagedSessions: 6,
+          engagementRate: 0.6,
+          keyEvents: 25,
+          sessionKeyEventRate: 0.8,
+          transactions: 0,
+          purchaseRevenue: null,
+        },
+        {
+          hostName: "www.example.com",
+          landingPage: "/pricing/",
+          sessions: 10,
+          activeUsers: 7,
+          engagedSessions: 4,
+          engagementRate: 0.4,
+          keyEvents: 30,
+          sessionKeyEventRate: 4,
+          transactions: 0,
+          purchaseRevenue: null,
+        },
+      ],
+      rowCount: 2,
+      totalRowCount: 2,
+    });
+
+    const result = await SearchOpportunityService.getOpportunities({
+      projectId: "project_1",
+    });
+
+    expect(result.rows[0]?.ga4).toMatchObject({
+      sessions: 20,
+      keyEvents: 55,
+      // 4 is not a share, so it is capped at 1 before the session-weighted blend.
+      sessionKeyEventRate: 0.9,
+    });
   });
 
   it("drops a page when any URL variant already ranks above the band", async () => {

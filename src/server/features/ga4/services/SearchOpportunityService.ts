@@ -97,6 +97,13 @@ function nonNegativeCount(value: unknown): number {
   return parsed != null && parsed > 0 ? parsed : 0;
 }
 
+/** GA4 rates are a share of sessions (0..1), not a count per session. */
+function unitRate(value: unknown): number {
+  const parsed = finiteNumber(value);
+  if (parsed == null || parsed <= 0) return 0;
+  return parsed > 1 ? 1 : parsed;
+}
+
 function numberField(
   row: Record<string, string | number | null>,
   name: string,
@@ -130,8 +137,16 @@ function mergeGa4Rows(
   const sessions = nonNegativeCount(merged.sessions);
   merged.engagementRate =
     sessions > 0 ? nonNegativeCount(merged.engagedSessions) / sessions : 0;
+  // sessionKeyEventRate is the share of sessions that included a key event.
+  // keyEvents / sessions is events per session and can exceed 1.
+  const currentSessions = nonNegativeCount(current.sessions);
+  const incomingSessions = nonNegativeCount(incoming.sessions);
   merged.sessionKeyEventRate =
-    sessions > 0 ? nonNegativeCount(merged.keyEvents) / sessions : 0;
+    sessions > 0
+      ? (currentSessions * unitRate(current.sessionKeyEventRate) +
+          incomingSessions * unitRate(incoming.sessionKeyEventRate)) /
+        sessions
+      : 0;
   return merged;
 }
 
