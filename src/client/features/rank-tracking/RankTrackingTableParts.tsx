@@ -1,6 +1,7 @@
 import { Sparkles } from "lucide-react";
 import { toast } from "sonner";
-import { buildCsv, downloadCsv } from "@/client/lib/csv";
+import { resolveUrlHref } from "@/client/components/table/url";
+import { buildCsv, csvFixed, downloadCsv } from "@/client/lib/csv";
 import { exportTableToSheets } from "@/client/lib/exportToSheets";
 import { captureClientEvent } from "@/client/lib/posthog";
 import { formatLocationLabel } from "@/shared/keyword-locations";
@@ -118,15 +119,27 @@ export function DeviceUrlCell({
   if (!result.rankingUrl) {
     return <span className="text-base-content/40 text-xs">-</span>;
   }
+  const href = toFullUrl(result.rankingUrl, domain);
+  const label = toPath(result.rankingUrl);
+  if (!href) {
+    return (
+      <span
+        className="block truncate text-xs text-base-content/70"
+        title={result.rankingUrl}
+      >
+        {label}
+      </span>
+    );
+  }
   return (
     <a
-      href={toFullUrl(result.rankingUrl, domain)}
+      href={href}
       target="_blank"
       rel="noopener noreferrer"
       className="link link-hover block truncate text-xs"
       title={result.rankingUrl}
     >
-      {toPath(result.rankingUrl)}
+      {label}
     </a>
   );
 }
@@ -137,14 +150,16 @@ const compactFormatter = new Intl.NumberFormat("en-US", {
 });
 
 export function VolumeCell({ value }: { value: number | null }) {
-  if (value == null) return <span className="text-base-content/40">-</span>;
+  if (value == null || !Number.isFinite(value))
+    return <span className="text-base-content/40">-</span>;
   return (
     <span className="font-mono text-sm">{compactFormatter.format(value)}</span>
   );
 }
 
 export function DifficultyCell({ value }: { value: number | null }) {
-  if (value == null) return <span className="text-base-content/40">-</span>;
+  if (value == null || !Number.isFinite(value))
+    return <span className="text-base-content/40">-</span>;
   let badgeClass = "bg-success/20 text-success";
   if (value > 60) badgeClass = "bg-error/20 text-error";
   else if (value > 30) badgeClass = "bg-warning/20 text-warning";
@@ -158,7 +173,8 @@ export function DifficultyCell({ value }: { value: number | null }) {
 }
 
 export function CpcCell({ value }: { value: number | null }) {
-  if (value == null) return <span className="text-base-content/40">-</span>;
+  if (value == null || !Number.isFinite(value))
+    return <span className="text-base-content/40">-</span>;
   return <span className="font-mono text-sm">${value.toFixed(2)}</span>;
 }
 
@@ -266,7 +282,7 @@ export function exportRankTrackingCsv(
   // clipboard/Sheets export uses raw numbers (see buildRankTrackingExport).
   const csvRows = rows.map((row) =>
     row.map((cell, idx) =>
-      idx === 3 && typeof cell === "number" ? cell.toFixed(2) : cell,
+      idx === 3 && typeof cell === "number" ? csvFixed(cell, 2) : cell,
     ),
   );
   downloadCsv(`rank-tracking-${domain}.csv`, buildCsv(headers, csvRows));
@@ -281,7 +297,6 @@ function toPath(url: string): string {
   }
 }
 
-function toFullUrl(url: string, domain: string): string {
-  if (url.startsWith("http")) return url;
-  return `https://${domain}${url}`;
+function toFullUrl(url: string, domain: string): string | null {
+  return resolveUrlHref(url, domain);
 }

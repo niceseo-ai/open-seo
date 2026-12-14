@@ -62,12 +62,12 @@ export function getResearchInputPath(input: string): string {
 }
 
 export function formatNumber(value: number | null | undefined) {
-  if (value == null) return "-";
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
   return new Intl.NumberFormat().format(value);
 }
 
 export function formatRounded(value: number | null | undefined) {
-  if (value == null) return "-";
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
   return new Intl.NumberFormat().format(Math.round(value));
 }
 

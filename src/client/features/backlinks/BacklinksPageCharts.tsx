@@ -183,7 +183,7 @@ function EmptyChartState() {
 }
 
 function formatAxisValue(value: unknown) {
-  if (typeof value !== "number") return "";
+  if (typeof value !== "number" || !Number.isFinite(value)) return "";
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(0)}K`;
   return String(value);

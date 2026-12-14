@@ -71,7 +71,7 @@ export function HttpStatusBadge({ code }: { code: number | null }) {
 }
 
 export function LighthouseScoreBadge({ score }: { score: number | null }) {
-  if (score == null) {
+  if (score == null || !Number.isFinite(score)) {
     return <span className="text-xs text-base-content/40">-</span>;
   }
   const color =

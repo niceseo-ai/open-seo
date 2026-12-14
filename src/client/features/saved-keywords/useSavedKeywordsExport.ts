@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { buildCsv, downloadCsv } from "@/client/lib/csv";
+import { buildCsv, csvFixed, downloadCsv } from "@/client/lib/csv";
 import { getStandardErrorMessage } from "@/client/lib/error-messages";
 import { exportTableToSheets } from "@/client/lib/exportToSheets";
 import { captureClientEvent } from "@/client/lib/posthog";
@@ -131,7 +131,7 @@ function downloadKeywordCsv(rows: SavedKeywordRow[]) {
     .map((row) =>
       row.map((cell, index) =>
         (index === 2 || index === 3) && typeof cell === "number"
-          ? cell.toFixed(2)
+          ? csvFixed(cell, 2)
           : cell,
       ),
     );

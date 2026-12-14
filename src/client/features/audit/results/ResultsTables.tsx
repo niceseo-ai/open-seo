@@ -177,7 +177,7 @@ function buildPerformanceColumns({
       header: ({ column }) => <SortableHeader column={column} label="LCP" />,
       cell: ({ getValue }) => {
         const value = getValue();
-        return value ? (
+        return value && Number.isFinite(value) ? (
           <span className="text-xs">{(value / 1000).toFixed(1)}s</span>
         ) : (
           <span className="text-xs text-base-content/40">-</span>
@@ -189,7 +189,7 @@ function buildPerformanceColumns({
       header: ({ column }) => <SortableHeader column={column} label="CLS" />,
       cell: ({ getValue }) => {
         const value = getValue();
-        return value != null ? (
+        return value != null && Number.isFinite(value) ? (
           <span className="text-xs">{value.toFixed(3)}</span>
         ) : (
           <span className="text-xs text-base-content/40">-</span>
@@ -201,7 +201,7 @@ function buildPerformanceColumns({
       header: ({ column }) => <SortableHeader column={column} label="INP" />,
       cell: ({ getValue }) => {
         const value = getValue();
-        return value ? (
+        return value && Number.isFinite(value) ? (
           <span className="text-xs">{Math.round(value)}ms</span>
         ) : (
           <span className="text-xs text-base-content/40">-</span>
@@ -213,7 +213,7 @@ function buildPerformanceColumns({
       header: ({ column }) => <SortableHeader column={column} label="TTFB" />,
       cell: ({ getValue }) => {
         const value = getValue();
-        return value ? (
+        return value && Number.isFinite(value) ? (
           <span className="text-xs">{Math.round(value)}ms</span>
         ) : (
           <span className="text-xs text-base-content/40">-</span>

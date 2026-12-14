@@ -58,12 +58,12 @@ export function buildSummaryStats(data: BacklinksOverviewData | undefined) {
 }
 
 export function formatNumber(value: number | null | undefined) {
-  if (value == null) return "-";
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
   return new Intl.NumberFormat().format(Math.round(value));
 }
 
 export function formatDecimal(value: number | null | undefined) {
-  if (value == null) return "-";
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
   return value.toFixed(value >= 100 ? 0 : 1);
 }
 

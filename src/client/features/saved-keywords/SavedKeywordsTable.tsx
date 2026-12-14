@@ -64,7 +64,9 @@ export function SavedKeywordsTable({
         header: ({ column }) => <SortableHeader column={column} label="CPC" />,
         cell: ({ getValue }) => {
           const value = getValue();
-          return value == null ? "-" : `$${value.toFixed(2)}`;
+          return value == null || !Number.isFinite(value)
+            ? "-"
+            : `$${value.toFixed(2)}`;
         },
       }),
       columnHelper.accessor("competition", {
@@ -77,7 +79,9 @@ export function SavedKeywordsTable({
         ),
         cell: ({ getValue }) => {
           const value = getValue();
-          return value == null ? "-" : value.toFixed(2);
+          return value == null || !Number.isFinite(value)
+            ? "-"
+            : value.toFixed(2);
         },
       }),
       columnHelper.accessor("keywordDifficulty", {

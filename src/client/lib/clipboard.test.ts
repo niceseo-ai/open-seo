@@ -102,6 +102,32 @@ describe("copyTableToClipboard", () => {
     expect(written[0].plain).toBe("A\tB\n\t");
   });
 
+  it("does not link slash-less, credentialed, or non-http URLs", async () => {
+    const { written } = mockClipboard();
+    await copyTableToClipboard(
+      ["URL"],
+      [
+        ["http:example.com"],
+        ["https://user:pass@example.com/a"],
+        ["javascript:alert(1)"],
+        ["http+evil://example.com/a"],
+      ],
+    );
+    expect(written[0].html).not.toContain("<a ");
+    expect(written[0].html).not.toContain('href="javascript:');
+    expect(written[0].html).not.toContain('href="https://user:pass@');
+  });
+
+  it("does not copy NaN or Infinity into the sheet", async () => {
+    const { written } = mockClipboard();
+    await copyTableToClipboard(
+      ["N"],
+      [[Number.NaN], [Number.POSITIVE_INFINITY], [Number.NEGATIVE_INFINITY]],
+    );
+    expect(written[0].plain).not.toMatch(/NaN|Infinity/);
+    expect(written[0].html).not.toMatch(/NaN|Infinity/);
+  });
+
   it("throws when the Clipboard API is unavailable", async () => {
     vi.stubGlobal("navigator", {});
     await expect(copyTableToClipboard(["X"], [["y"]])).rejects.toThrow(

@@ -6,6 +6,7 @@ import {
   Info,
   TriangleAlert,
 } from "lucide-react";
+import { getSafeExternalUrl } from "@/client/lib/safeUrl";
 import type { LighthouseIssue } from "./types";
 
 export function LighthouseIssueRow({ issue }: { issue: LighthouseIssue }) {
@@ -98,11 +99,13 @@ export function LighthouseIssueRow({ issue }: { issue: LighthouseIssue }) {
 }
 
 function formatMs(ms: number) {
+  if (!Number.isFinite(ms)) return "-";
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
   return `${ms}ms`;
 }
 
 function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes)) return "-";
   if (bytes === 0) return "0 B";
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -123,18 +126,23 @@ function renderInlineMarkdown(markdown: string): ReactNode {
       nodes.push(markdown.slice(cursor, index));
     }
 
-    nodes.push(
-      <a
-        key={`${href}-${index}`}
-        href={href}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="link link-primary inline-flex items-center gap-1"
-      >
-        {label}
-        <ExternalLink className="size-3" />
-      </a>,
-    );
+    const safeHref = getSafeExternalUrl(href);
+    if (!safeHref) {
+      nodes.push(label);
+    } else {
+      nodes.push(
+        <a
+          key={`${safeHref}-${index}`}
+          href={safeHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="link link-primary inline-flex items-center gap-1"
+        >
+          {label}
+          <ExternalLink className="size-3" />
+        </a>,
+      );
+    }
 
     cursor = index + raw.length;
     match = linkPattern.exec(markdown);

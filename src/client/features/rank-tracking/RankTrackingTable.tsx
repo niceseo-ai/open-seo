@@ -11,8 +11,7 @@ import {
   TableBulkActionButton,
   TableBulkExportMenu,
 } from "@/client/components/table/TableBulkActionBar";
-import { buildCsv } from "@/client/lib/csv";
-import { downloadCsv } from "@/client/lib/csv";
+import { buildCsv, csvFixed, downloadCsv } from "@/client/lib/csv";
 import { exportTableToSheets } from "@/client/lib/exportToSheets";
 import { captureClientEvent } from "@/client/lib/posthog";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -116,7 +115,7 @@ export function RankTrackingTable({
     );
     const csvRows = exportRows.map((row) =>
       row.map((cell, idx) =>
-        idx === 3 && typeof cell === "number" ? cell.toFixed(2) : cell,
+        idx === 3 && typeof cell === "number" ? csvFixed(cell, 2) : cell,
       ),
     );
     downloadCsv(

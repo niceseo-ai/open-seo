@@ -1,4 +1,7 @@
 import { ExternalLink } from "lucide-react";
+import { getSafeExternalUrl } from "@/client/lib/safeUrl";
+
+export { getSafeExternalUrl };
 
 export function formatUrlForDisplay(value: string): string {
   try {
@@ -71,15 +74,4 @@ function getUrlDisplayLabel(
     }
   }
   return formatUrlForDisplay(value);
-}
-
-export function getSafeExternalUrl(value: string) {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "http:" || parsed.protocol === "https:"
-      ? parsed.toString()
-      : null;
-  } catch {
-    return null;
-  }
 }

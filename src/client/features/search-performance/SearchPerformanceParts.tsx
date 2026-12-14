@@ -138,7 +138,13 @@ export function TabButton({
 type Delta = { text: string; improved: boolean } | null;
 
 function percentDelta(current: number, previous: number): Delta {
-  if (previous <= 0) return null;
+  if (
+    !Number.isFinite(current) ||
+    !Number.isFinite(previous) ||
+    previous <= 0
+  ) {
+    return null;
+  }
   const change = (current - previous) / previous;
   const pct = (change * 100).toFixed(1);
   return { text: `${change >= 0 ? "+" : ""}${pct}%`, improved: change >= 0 };
@@ -146,7 +152,14 @@ function percentDelta(current: number, previous: number): Delta {
 
 /** Position falls as rankings improve, so the delta is inverted. */
 function positionDelta(current: number, previous: number): Delta {
-  if (previous <= 0 || current <= 0) return null;
+  if (
+    !Number.isFinite(current) ||
+    !Number.isFinite(previous) ||
+    previous <= 0 ||
+    current <= 0
+  ) {
+    return null;
+  }
   const change = previous - current;
   return {
     text: `${change >= 0 ? "+" : ""}${change.toFixed(1)}`,
