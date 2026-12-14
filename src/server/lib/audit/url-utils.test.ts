@@ -34,6 +34,12 @@ describe("normalizeUrl", () => {
   it("returns null for unsupported protocol", () => {
     expect(normalizeUrl("mailto:test@example.com")).toBeNull();
   });
+
+  it("folds a trailing DNS dot and drops userinfo so the public page is one key", () => {
+    expect(
+      normalizeUrl("https://user:secret@Example.COM./path/?b=2&a=1#section"),
+    ).toBe("https://example.com/path/?a=1&b=2");
+  });
 });
 
 describe("canonicalUrlKey", () => {
@@ -52,6 +58,27 @@ describe("canonicalUrlKey", () => {
   it("keeps the trailing-slash distinction in the path", () => {
     expect(canonicalUrlKey("https://example.com/services")).not.toBe(
       canonicalUrlKey("https://example.com/services/"),
+    );
+  });
+
+  it("treats a trailing DNS dot and embedded userinfo as the same page", () => {
+    expect(canonicalUrlKey("https://www.example.com./services")).toBe(
+      canonicalUrlKey("https://user:secret@example.com/services"),
+    );
+  });
+
+  it("does not collapse an explicit http port 443 into default https", () => {
+    expect(canonicalUrlKey("http://www.example.com.:443/services")).toBe(
+      "http://example.com:443/services",
+    );
+    expect(canonicalUrlKey("http://example.com:443/services")).not.toBe(
+      canonicalUrlKey("https://example.com/services"),
+    );
+    expect(canonicalUrlKey("http://example.com:80/services")).toBe(
+      canonicalUrlKey("https://example.com/services"),
+    );
+    expect(canonicalUrlKey("http://example.com:8080/services")).toBe(
+      canonicalUrlKey("https://example.com:8080/services"),
     );
   });
 });
@@ -73,6 +100,21 @@ describe("isSameOrigin", () => {
     expect(isSameOrigin("https://example.org", "https://example.com")).toBe(
       false,
     );
+  });
+
+  it("treats a trailing DNS dot as the same host, including www", () => {
+    expect(
+      isSameOrigin("https://www.example.com./page", "https://example.com"),
+    ).toBe(true);
+    expect(
+      isSameOrigin("https://example.com./page", "http://example.com"),
+    ).toBe(true);
+  });
+
+  it("does not treat http on port 443 as the https default origin", () => {
+    expect(
+      isSameOrigin("https://example.com/page", "http://example.com:443"),
+    ).toBe(false);
   });
 });
 

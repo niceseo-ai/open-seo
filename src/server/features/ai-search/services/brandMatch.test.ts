@@ -24,7 +24,10 @@ describe("textMentionsBrand", () => {
   it("matches across the other unicode dashes models emit", () => {
     for (const dash of ["‐", "‒", "–", "—", "−"]) {
       expect(
-        textMentionsBrand(`We recommend B${dash}Line Electrical Services.`, "B-Line Electrical Services"),
+        textMentionsBrand(
+          `We recommend B${dash}Line Electrical Services.`,
+          "B-Line Electrical Services",
+        ),
         `dash U+${dash.codePointAt(0)!.toString(16)}`,
       ).toBe(true);
     }
@@ -40,9 +43,9 @@ describe("textMentionsBrand", () => {
   });
 
   it("matches a curly apostrophe against a straight one", () => {
-    expect(textMentionsBrand("Call Lloyd’s Electric.", "Lloyd's Electric")).toBe(
-      true,
-    );
+    expect(
+      textMentionsBrand("Call Lloyd’s Electric.", "Lloyd's Electric"),
+    ).toBe(true);
   });
 
   it("matches across a non-breaking space", () => {
@@ -99,5 +102,78 @@ describe("citationMatchesBrand", () => {
 
   it("returns false when no brand is supplied", () => {
     expect(citationMatchesBrand("https://x.test/", "X", null)).toBe(false);
+  });
+
+  it("matches the brand's own hostname when the title does not name it", () => {
+    expect(
+      citationMatchesBrand(
+        "https://www.b-line-electric.co.uk/services",
+        "Electrician in Woodstock",
+        "B-Line Electric",
+      ),
+    ).toBe(true);
+    expect(
+      citationMatchesBrand(
+        "https://shop.blineelectric.ca/book",
+        "Book a visit",
+        "B-Line Electric",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not treat a brand slug in the path or query as the brand's site", () => {
+    expect(
+      citationMatchesBrand(
+        "https://news.example.com/reviews/b-line-electrical-services",
+        "Electricians compared",
+        "B-Line Electrical Services",
+      ),
+    ).toBe(false);
+    expect(
+      citationMatchesBrand(
+        "https://example.com/search?q=blineelectricalservices",
+        "Search results",
+        "B-Line Electrical Services",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not match a brand that is only part of a longer hostname", () => {
+    expect(
+      citationMatchesBrand(
+        "https://blineelectric.ca/",
+        "Woodstock electrician",
+        "Line Electric",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not match a brand that is only the public suffix", () => {
+    expect(
+      citationMatchesBrand("https://about.google/brand", "About", "Google"),
+    ).toBe(false);
+    expect(
+      citationMatchesBrand(
+        "https://some-shop.blogspot.com/post",
+        "A post",
+        "Blogspot",
+      ),
+    ).toBe(false);
+    expect(
+      citationMatchesBrand("https://www.google.com/", "Search", "Google"),
+    ).toBe(true);
+  });
+
+  it("does not hostname-match a short brand or an unparseable URL", () => {
+    expect(citationMatchesBrand("https://klean.co/", "Home", "Klean")).toBe(
+      false,
+    );
+    expect(
+      citationMatchesBrand(
+        "not a url blineelectric",
+        "Home",
+        "B-Line Electric",
+      ),
+    ).toBe(false);
   });
 });

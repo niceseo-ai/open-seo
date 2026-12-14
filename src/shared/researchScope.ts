@@ -141,7 +141,9 @@ export function parseResearchTarget(
     };
   }
 
-  const urlHostname = parsed.hostname.toLowerCase();
+  // `example.com.` is the same host as `example.com`. A trailing DNS root
+  // dot must not fail validation or create a second research target.
+  const urlHostname = parsed.hostname.toLowerCase().replace(/\.+$/, "");
   const hostname = urlHostname.replace(/^www\./, "");
   // The charset check rejects hosts like my_site.com that URL() and tldts
   // accept but DataForSEO bills and fails with an opaque "Invalid Field".
@@ -196,11 +198,15 @@ export const RESEARCH_SCOPE_FILTER_SLOTS: Record<
 export const BACKLINKS_SUBFOLDER_FILTER_CONDITIONS = 4;
 
 function hostMatches(candidateHost: string, target: ResearchTarget): boolean {
-  const host = candidateHost.toLowerCase().replace(/^www\./, "");
+  const host = candidateHost
+    .toLowerCase()
+    .replace(/\.+$/, "")
+    .replace(/^www\./, "");
+  const targetHost = target.hostname.toLowerCase().replace(/\.+$/, "");
   if (target.scope === "subdomains") {
-    return host === target.hostname || host.endsWith(`.${target.hostname}`);
+    return host === targetHost || host.endsWith(`.${targetHost}`);
   }
-  return host === target.hostname;
+  return host === targetHost;
 }
 
 /**
