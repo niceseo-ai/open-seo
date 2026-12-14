@@ -195,6 +195,7 @@ export function createGa4AdminClient(opts: {
       );
     }
     if (!response.ok) {
+      await discardUnreadBody(response);
       throw new Ga4AdminApiError(
         response.status,
         adminMessageForStatus(response.status),
@@ -401,10 +402,84 @@ export type Ga4RunReportRequest = {
   returnPropertyQuota: true;
 };
 
+const HTTP_DATE_IMF =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const HTTP_DATE_RFC850 =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+const HTTP_DATE_ASCTIME =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+
+/**
+ * Retry-After is either delta-seconds or an HTTP-date (RFC 9110).
+ * Date.parse is intentionally not used on its own: it accepts "-1" and "1.5"
+ * as dates, which would turn a malformed delay into a huge wait or a zero.
+ */
 function safeRetryAfter(response: Response): number | null {
-  const value = response.headers.get("retry-after");
-  if (!value || !/^\d+$/.test(value)) return null;
-  return Math.min(Number(value), 86_400);
+  const value = response.headers.get("retry-after")?.trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds)) return null;
+    return Math.min(seconds, 86_400);
+  }
+  if (
+    !HTTP_DATE_IMF.test(value) &&
+    !HTTP_DATE_RFC850.test(value) &&
+    !HTTP_DATE_ASCTIME.test(value)
+  ) {
+    return null;
+  }
+  const dateMs = Date.parse(value);
+  if (!Number.isFinite(dateMs)) return null;
+  const seconds = Math.ceil((dateMs - Date.now()) / 1000);
+  if (seconds <= 0) return 0;
+  return Math.min(seconds, 86_400);
+}
+
+async function discardUnreadBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The status is already known. A cancel failure must not replace it.
+  }
+}
+
+/** Read at most maxBytes, then cancel. Copies each chunk before the next read. */
+async function readLimitedText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const room = maxBytes - total;
+      const piece = value.byteLength > room ? value.subarray(0, room) : value;
+      chunks.push(piece.slice());
+      total += piece.byteLength;
+      if (piece.byteLength < value.byteLength) break;
+    }
+    // A body that lands exactly on the cap can still have unread bytes.
+    if (total >= maxBytes) await reader.cancel();
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // cancel() can release the lock before we get here.
+    }
+  }
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(joined);
 }
 
 function dataMessageForStatus(status: number): string {
@@ -447,21 +522,21 @@ export function createGa4DataClient(opts: {
         );
       }
       if (!response.ok) {
-        const body = await response
-          .text()
-          .then((responseBody) => responseBody.slice(0, MAX_ERROR_BODY_LENGTH))
-          .catch((error: unknown) => {
-            // A timed-out error body means no usable response: status 0,
-            // not the HTTP status whose body never arrived.
-            if (error instanceof Error && error.name === "TimeoutError") {
-              throw new Ga4DataApiError(
-                0,
-                "Google Analytics reporting is temporarily unavailable.",
-              );
-            }
-            if (isAbortError(error)) throw error;
-            return "";
-          });
+        let body = "";
+        try {
+          // Slice-after-text() buffers the whole error page first. A stalled
+          // or huge body must stop at the cap, and a timeout must stay status 0.
+          body = await readLimitedText(response, MAX_ERROR_BODY_LENGTH);
+        } catch (error: unknown) {
+          if (error instanceof Error && error.name === "TimeoutError") {
+            throw new Ga4DataApiError(
+              0,
+              "Google Analytics reporting is temporarily unavailable.",
+            );
+          }
+          if (isAbortError(error)) throw error;
+          body = "";
+        }
         let upstreamReason: string | null = null;
         try {
           const parsed = googleErrorSchema.safeParse(JSON.parse(body));

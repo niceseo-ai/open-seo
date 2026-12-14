@@ -58,6 +58,63 @@ describe("crawlPage fetch-time SSRF guard (F10)", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(page).toMatchObject({ statusCode: 404, fetchClass: "ok" });
   });
+
+  it("cancels a redirect body instead of leaving the connection open", async () => {
+    let cancelled = false;
+    vi.mocked(fetch).mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 301, headers: { location: "/next" } },
+      ),
+    );
+
+    const page = await crawlPage(
+      "https://example.com/old",
+      0,
+      false,
+      vi.fn().mockResolvedValue(true),
+    );
+
+    expect(page).toMatchObject({
+      statusCode: 301,
+      redirectUrl: "https://example.com/next",
+    });
+    expect(cancelled).toBe(true);
+  });
+
+  it("cancels a non-HTML body instead of leaving the connection open", async () => {
+    let cancelled = false;
+    vi.mocked(fetch).mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(new Uint8Array(1024));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/pdf" } },
+      ),
+    );
+
+    const page = await crawlPage(
+      "https://example.com/file.pdf",
+      0,
+      false,
+      vi.fn().mockResolvedValue(true),
+    );
+
+    expect(page).toMatchObject({ statusCode: 200, isHtml: false });
+    expect(cancelled).toBe(true);
+  });
 });
 
 const html = (body: string) =>

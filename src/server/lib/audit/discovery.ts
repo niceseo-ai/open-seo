@@ -56,8 +56,13 @@ async function fetchRobotsTxtText(
     if (!fetched) return null;
     const { response } = fetched;
 
-    if (!response.ok) return null;
-    return (await response.text()).slice(0, MAX_ROBOTS_TXT_BYTES);
+    if (!response.ok) {
+      await discardResponseBody(response);
+      return null;
+    }
+    // Cap while reading. response.text() would buffer a hostile robots.txt
+    // (tens of MB) before the slice, which is enough to kill the isolate.
+    return await readResponseText(response, MAX_ROBOTS_TXT_BYTES, "prefix");
   } catch (error) {
     console.warn("Failed to fetch robots.txt:", error);
     return null;
@@ -142,25 +147,59 @@ function isTimeoutError(error: unknown): boolean {
   return "name" in error && error.name === "TimeoutError";
 }
 
-/** Read a response body up to maxBytes; null when the body exceeds it. */
-async function readBodyCapped(
+async function discardResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body is being dropped. A cancel failure must not fail discovery.
+  }
+}
+
+/**
+ * Read a response body up to maxBytes.
+ * - "prefix": keep the first maxBytes and cancel the rest (robots.txt).
+ * - "exact": return null when the body exceeds maxBytes (sitemap XML that
+ *   would not parse if truncated).
+ * Chunks are copied immediately: a byte source may reuse its buffer on the
+ * next read.
+ */
+async function readResponseText(
   response: Response,
   maxBytes: number,
+  mode: "prefix" | "exact",
 ): Promise<string | null> {
   if (!response.body) return "";
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      return null;
+  let oversized = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        if (mode === "prefix") {
+          const piece = value.subarray(0, maxBytes - total);
+          chunks.push(piece.slice());
+          total += piece.byteLength;
+        } else {
+          oversized = true;
+        }
+        await reader.cancel();
+        break;
+      }
+      chunks.push(value.slice());
+      total += value.byteLength;
     }
-    chunks.push(value);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // cancel() can release the lock before we get here.
+    }
   }
+  if (oversized) return null;
   const joined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -168,6 +207,14 @@ async function readBodyCapped(
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(joined);
+}
+
+/** Read a response body up to maxBytes; null when the body exceeds it. */
+async function readBodyCapped(
+  response: Response,
+  maxBytes: number,
+): Promise<string | null> {
+  return readResponseText(response, maxBytes, "exact");
 }
 
 async function fetchSitemapDocumentWithRetry(

@@ -27,24 +27,41 @@ type SiteReadResult = {
 
 // Bounded read: accumulate up to MAX_RESPONSE_BYTES regardless of whether
 // content-length is present (chunked / CDN responses often omit it).
+async function discardUnreadBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body is being dropped. A cancel failure must not fail the scrape.
+  }
+}
+
 async function readBoundedText(response: Response): Promise<string | null> {
   const reader = response.body?.getReader();
   if (!reader) return null;
   const decoder = new TextDecoder();
   let result = "";
   let bytesRead = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytesRead += value.byteLength;
-    if (bytesRead > MAX_RESPONSE_BYTES) {
-      await reader.cancel();
-      return null;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      bytesRead += value.byteLength;
+      if (bytesRead > MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      result += decoder.decode(value, { stream: true });
     }
-    result += decoder.decode(value, { stream: true });
+    result += decoder.decode();
+    return result;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // cancel() can release the lock before we get here.
+    }
   }
-  result += decoder.decode();
-  return result;
 }
 
 async function fetchText(url: string): Promise<string | null> {
@@ -59,6 +76,9 @@ async function fetchText(url: string): Promise<string | null> {
 
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
+      // Don't buffer the redirect body. A 302 with a huge payload would pin
+      // memory before we ever request the (re-validated) target.
+      await discardUnreadBody(response);
       if (!location) return null;
       let redirectUrl: string;
       try {
@@ -75,11 +95,17 @@ async function fetchText(url: string): Promise<string | null> {
         redirect: "manual",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
-      if (!redirected.ok) return null;
+      if (!redirected.ok) {
+        await discardUnreadBody(redirected);
+        return null;
+      }
       return await readBoundedText(redirected);
     }
 
-    if (!response.ok) return null;
+    if (!response.ok) {
+      await discardUnreadBody(response);
+      return null;
+    }
     return await readBoundedText(response);
   } catch {
     return null;
