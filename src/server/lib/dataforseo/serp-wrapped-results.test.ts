@@ -74,4 +74,46 @@ describe("buildRankCheckResult google.com/goto wrapped results", () => {
       url: "https://www.millcreekbakery.ca",
     });
   });
+
+  it.each([
+    ["google.ca", "https://www.millcreekbakery.ca/path?q=1#menu"],
+    ["www.google.co.uk", "https://www.millcreekbakery.ca/path?q=1#menu"],
+    ["www.google.com.au", "https://www.millcreekbakery.ca/path?q=1#menu"],
+    ["google.com.", "www.millcreekbakery.ca:443/path?q=1#menu"],
+  ])("unwraps regional wrapper %s", (domain, breadcrumb) => {
+    const result = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "bakeries kelowna",
+        targetDomain: "  WWW.Millcreekbakery.CA:443  ",
+      },
+      [{ ...wrapped(3, breadcrumb), domain }],
+    );
+    const url = breadcrumb.startsWith("http")
+      ? breadcrumb
+      : `https://${breadcrumb}`;
+    expect(result).toMatchObject({ position: 3, url });
+  });
+
+  it("does not treat a lookalike host as a Google wrapper", () => {
+    const result = buildRankCheckResult(
+      {
+        keywordId: "kw-1",
+        keyword: "bakeries kelowna",
+        targetDomain: "millcreekbakery.ca",
+      },
+      [
+        {
+          ...wrapped(1, "https://www.millcreekbakery.ca"),
+          domain: "google.com.evil.com",
+        },
+        {
+          ...wrapped(2, "javascript://example.com/%0aalert(1)"),
+          domain: "www.google.com",
+        },
+      ],
+    );
+    expect(result.position).toBeNull();
+    expect(result.url).toBeNull();
+  });
 });
