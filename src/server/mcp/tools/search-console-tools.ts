@@ -108,6 +108,25 @@ function invalidRequest(
 // One thousand rows per page. A million is 1,000 pages, past any real query.
 const GSC_MAX_START_ROW = 1_000_000;
 
+function describeGscStatus(status: number): string {
+  if (status === 401 || status === 403) {
+    return "Search Console denied access to this property (no verified permission, or the connection was revoked).";
+  }
+  if (status === 429) {
+    return "Search Console rate limit reached. Retry shortly.";
+  }
+  if (status === 404) {
+    return "Search Console property not found. It may have been removed in Search Console.";
+  }
+  if (status === 0) {
+    return "Search Console did not respond in time. Retry shortly.";
+  }
+  if (status >= 400 && status < 500) {
+    return "Search Console rejected the request. Check the date range, filters, or URLs.";
+  }
+  return "Search Console reporting is temporarily unavailable.";
+}
+
 function describeGscError(error: unknown): string {
   if (error instanceof GscNotConnectedError) {
     return "Search Console is not connected for this project.";
@@ -115,22 +134,68 @@ function describeGscError(error: unknown): string {
   if (error instanceof GscTokenError) {
     return "The Search Console connection has expired or was revoked. Reconnect it to continue.";
   }
-  if (error instanceof GscApiError) {
-    if (error.status === 401 || error.status === 403) {
-      return "Search Console denied access to this property (no verified permission, or the connection was revoked).";
-    }
-    if (error.status === 429) {
-      return "Search Console rate limit reached. Retry shortly.";
-    }
-    if (error.status === 404) {
-      return "Search Console property not found. It may have been removed in Search Console.";
-    }
-    if (error.status === 0) {
-      return "Search Console did not respond in time. Retry shortly.";
-    }
-    return "Search Console reporting is temporarily unavailable.";
-  }
+  if (error instanceof GscApiError) return describeGscStatus(error.status);
   return "Search Console request failed.";
+}
+
+function searchConsoleNeedsReconnect(error: unknown): boolean {
+  if (error instanceof GscTokenError) return true;
+  return (
+    error instanceof GscApiError &&
+    (error.status === 401 || error.status === 403 || error.status === 404)
+  );
+}
+
+function searchConsoleFollowUp(error: unknown, connectUrl: string): string {
+  if (error instanceof GscNotConnectedError) {
+    return ` Connect it here: ${connectUrl}`;
+  }
+  if (searchConsoleNeedsReconnect(error)) {
+    return ` (reconnect at ${connectUrl})`;
+  }
+  return "";
+}
+
+function searchConsoleFailure(
+  error: unknown,
+  meta: ReturnType<typeof buildProjectMeta>,
+  connectUrl: string,
+) {
+  console.error("mcp.search_console:", error);
+  return mcpResponse({
+    text: `${describeGscError(error)}${searchConsoleFollowUp(error, connectUrl)}`,
+    meta,
+    structuredContent: {
+      ok: false,
+      reason:
+        error instanceof GscNotConnectedError ? "not_connected" : "api_error",
+      connectUrl,
+    },
+  });
+}
+
+const GSC_API_ERROR_STATUS = /^Search Console API error \((\d{3})\b/;
+
+const KNOWN_GSC_MESSAGES = new Set<string>([
+  "Search Console is not connected for this project.",
+  "Search Console is not connected for this project",
+  "The Search Console connection has expired or was revoked. Reconnect it to continue.",
+  describeGscStatus(401),
+  describeGscStatus(429),
+  describeGscStatus(404),
+  describeGscStatus(0),
+  describeGscStatus(400),
+  describeGscStatus(500),
+  "Search Console request failed.",
+  "Inspection failed",
+  "URL inspection failed.",
+]);
+
+function sanitizeInspectionError(error: string): string {
+  const statusText = GSC_API_ERROR_STATUS.exec(error)?.[1];
+  if (statusText !== undefined) return describeGscStatus(Number(statusText));
+  if (KNOWN_GSC_MESSAGES.has(error)) return error;
+  return "URL inspection failed.";
 }
 
 // ---------------------------------------------------------------------------
@@ -330,17 +395,7 @@ export const getSearchConsolePerformanceTool = {
         },
       });
     } catch (error) {
-      console.error("mcp.search_console:", error);
-      const isNotConnected = error instanceof GscNotConnectedError;
-      return mcpResponse({
-        text: `${describeGscError(error)}${isNotConnected ? ` Connect it here: ${connectUrl}` : ` (reconnect at ${connectUrl})`}`,
-        meta,
-        structuredContent: {
-          ok: false,
-          reason: isNotConnected ? "not_connected" : "api_error",
-          connectUrl,
-        },
-      });
+      return searchConsoleFailure(error, meta, connectUrl);
     }
   }),
 };
@@ -419,7 +474,12 @@ export const inspectUrlsTool = {
         languageCode: args.languageCode,
       });
 
-      const summaryLines = results.slice(0, TEXT_SUMMARY_ROWS).map((r) => {
+      const safeResults = results.map((row) =>
+        typeof row.error === "string"
+          ? { ...row, error: sanitizeInspectionError(row.error) }
+          : row,
+      );
+      const summaryLines = safeResults.slice(0, TEXT_SUMMARY_ROWS).map((r) => {
         if (r.error) return `  ${r.url} — error: ${r.error}`;
         const index = r.result?.indexStatusResult;
         const verdict = index?.verdict ?? "UNKNOWN";
@@ -430,26 +490,16 @@ export const inspectUrlsTool = {
         return `  ${r.url} — ${verdict}: ${coverage}${canonical}`;
       });
       const text =
-        `${siteUrl} · inspected ${results.length} URL${results.length === 1 ? "" : "s"}\n` +
+        `${siteUrl} · inspected ${safeResults.length} URL${safeResults.length === 1 ? "" : "s"}\n` +
         summaryLines.join("\n");
 
       return mcpResponse({
         text,
         meta,
-        structuredContent: { ok: true, siteUrl, results },
+        structuredContent: { ok: true, siteUrl, results: safeResults },
       });
     } catch (error) {
-      console.error("mcp.search_console:", error);
-      const isNotConnected = error instanceof GscNotConnectedError;
-      return mcpResponse({
-        text: `${describeGscError(error)}${isNotConnected ? ` Connect it here: ${connectUrl}` : ` (reconnect at ${connectUrl})`}`,
-        meta,
-        structuredContent: {
-          ok: false,
-          reason: isNotConnected ? "not_connected" : "api_error",
-          connectUrl,
-        },
-      });
+      return searchConsoleFailure(error, meta, connectUrl);
     }
   }),
 };

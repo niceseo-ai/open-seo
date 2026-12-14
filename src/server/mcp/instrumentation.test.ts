@@ -212,6 +212,19 @@ describe("instrumentMcpToolHandler", () => {
     });
   });
 
+  it("returns the same code telemetry records for a plain Error code", async () => {
+    const wrapped = instrumentMcpToolHandler("demo", outputSchema, async () => {
+      throw new Error("NOT_FOUND");
+    });
+
+    await expect(wrapped({}, toolContext)).rejects.toThrow(/^NOT_FOUND$/);
+
+    expect(mocks.captureServerEvent.mock.calls[0][0]).toMatchObject({
+      event: "mcp:tool_call",
+      properties: { success: false, error_code: "NOT_FOUND" },
+    });
+  });
+
   it("records the activation milestone for a successful external call", async () => {
     const wrapped = instrumentMcpToolHandler("demo", outputSchema, async () =>
       okResult({ items: [] }),
