@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- keep the existing visibility queries in one repository */
 import {
   and,
   asc,
@@ -115,6 +116,7 @@ async function getDueConfigsWithOrganization(nowIso: string) {
       brand: aiVisibilityConfigs.brand,
       competitors: aiVisibilityConfigs.competitors,
       platforms: aiVisibilityConfigs.platforms,
+      skipBrandLookup: aiVisibilityConfigs.skipBrandLookup,
       scheduleInterval: aiVisibilityConfigs.scheduleInterval,
       promptSetVersion: aiVisibilityConfigs.promptSetVersion,
       nextRunAt: aiVisibilityConfigs.nextRunAt,

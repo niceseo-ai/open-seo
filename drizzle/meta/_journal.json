@@ -330,6 +330,13 @@
       "when": 1792036934437,
       "tag": "0046_proposal_rejections",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "6",
+      "when": 1797563502145,
+      "tag": "0047_fine_sunfire",
+      "breakpoints": true
     }
   ]
 }

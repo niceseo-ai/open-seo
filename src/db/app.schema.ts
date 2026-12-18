@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- keep the existing D1 table definitions together */
 import {
   sqliteTable,
   text,
@@ -529,6 +530,9 @@ export const aiVisibilityConfigs = sqliteTable(
     competitors: text("competitors").notNull().default("[]"),
     // JSON array of LlmPlatform ids, stored as text.
     platforms: text("platforms").notNull().default('["chat_gpt","google"]'),
+    skipBrandLookup: integer("skip_brand_lookup", { mode: "boolean" })
+      .notNull()
+      .default(false),
     scheduleInterval: text("schedule_interval", {
       enum: ["weekly", "monthly", "manual"],
     })

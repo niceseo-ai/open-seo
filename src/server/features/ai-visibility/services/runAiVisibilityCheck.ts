@@ -107,7 +107,7 @@ export async function executeAiVisibilityRun(input: {
   }
 
   const platforms = parsePlatformsJson(config.platforms);
-  const competitors = parseCompetitorsJson(config.competitors);
+  const skipBrandLookup = Boolean(config.skipBrandLookup);
   const activePrompts = await AiVisibilityRepository.getActivePromptsForConfig(
     input.configId,
   );
@@ -136,7 +136,6 @@ export async function executeAiVisibilityRun(input: {
         "AI visibility settings changed after the check was queued",
       );
   }
-  const lookupPlatforms = brandLookupPlatforms(platforms);
 
   // Atomic admission before any paid call: the pending -> running CAS also
   // checks the estate and per-config daily caps, for every trigger. A run the
@@ -172,28 +171,32 @@ export async function executeAiVisibilityRun(input: {
     // stores only what it spent itself.
     const jevSpentBefore = input.nameBudget.spentUsd;
 
-    const brandLookup = await getBrandLookup(
-      {
-        projectId: input.projectId,
-        query: config.brand,
-        competitors,
-        locationCode: project.locationCode,
-        languageCode: project.languageCode,
-      },
-      input.billingCustomer,
-    );
-    const filteredPlatformRows = brandLookup.perPlatform.filter((row) =>
-      lookupPlatforms.includes(row.platform),
-    );
-    const mentionsSum = sumMentionsForPlatforms(brandLookup, lookupPlatforms);
-    const brandLookupBlock: RunDetail["brandLookup"] = {
-      fetchedAt: brandLookup.fetchedAt,
-      totalMentions: mentionsSum.total,
-      partialMentions: mentionsSum.partialMentions,
-      shareOfVoicePct: targetSharePct(brandLookup),
-      perPlatform: filteredPlatformRows,
-      topCitedSources: brandLookup.topPages.slice(0, 10),
-    };
+    let brandLookupBlock: RunDetail["brandLookup"] = null;
+    if (!skipBrandLookup) {
+      const lookupPlatforms = brandLookupPlatforms(platforms);
+      const brandLookup = await getBrandLookup(
+        {
+          projectId: input.projectId,
+          query: config.brand,
+          competitors: parseCompetitorsJson(config.competitors),
+          locationCode: project.locationCode,
+          languageCode: project.languageCode,
+        },
+        input.billingCustomer,
+      );
+      const filteredPlatformRows = brandLookup.perPlatform.filter((row) =>
+        lookupPlatforms.includes(row.platform),
+      );
+      const mentionsSum = sumMentionsForPlatforms(brandLookup, lookupPlatforms);
+      brandLookupBlock = {
+        fetchedAt: brandLookup.fetchedAt,
+        totalMentions: mentionsSum.total,
+        partialMentions: mentionsSum.partialMentions,
+        shareOfVoicePct: targetSharePct(brandLookup),
+        perPlatform: filteredPlatformRows,
+        topCitedSources: brandLookup.topPages.slice(0, 10),
+      };
+    }
     const promptResults: RunDetail["prompts"] = [];
     // Up to 10 prompts, each explorePrompt call isolated in try/catch so one
     // failure cannot abort the run. Models for one prompt run in parallel
@@ -267,6 +270,7 @@ export async function executeAiVisibilityRun(input: {
       promptsUndecided,
       jevSpendUsd: input.nameBudget.spentUsd - jevSpentBefore,
       brandLookup: brandLookupBlock,
+      brandLookupSkipped: skipBrandLookup,
       prompts: promptResults,
     };
 
@@ -276,14 +280,15 @@ export async function executeAiVisibilityRun(input: {
       {
         status: "completed",
         finishedAt,
-        totalMentions: detail.brandLookup.totalMentions,
-        shareOfVoicePct: detail.brandLookup.shareOfVoicePct,
+        totalMentions: detail.brandLookup?.totalMentions ?? null,
+        shareOfVoicePct: detail.brandLookup?.shareOfVoicePct ?? null,
         promptsWithBrand,
         promptsChecked,
         detail: JSON.stringify(detail),
         costNote: buildCostNote({
           promptExplorerCalls: promptExplorerCalls + promptRetries,
           models: explorerModels,
+          skipBrandLookup,
         }),
       },
       { requireRunning: true },

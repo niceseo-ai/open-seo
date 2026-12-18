@@ -59,6 +59,7 @@ function latest(
       id: "cfg_1",
       brand: "Brand cfg_1",
       competitors: [],
+      skipBrandLookup: false,
       platforms: ["chat_gpt", "google"],
       scheduleInterval: "weekly",
       promptSetVersion: 3,

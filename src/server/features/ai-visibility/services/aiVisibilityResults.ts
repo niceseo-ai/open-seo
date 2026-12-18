@@ -38,7 +38,7 @@ function parsePartialMentionsFromDetail(detail: string | null): boolean {
     const parsed: unknown = JSON.parse(detail);
     if (!parsed || typeof parsed !== "object") return false;
     const brandLookup = (
-      parsed as { brandLookup?: { partialMentions?: boolean } }
+      parsed as { brandLookup?: { partialMentions?: boolean } | null }
     ).brandLookup;
     return Boolean(brandLookup?.partialMentions);
   } catch {
@@ -153,6 +153,7 @@ export async function getLatestResults(
         brand: config.brand,
         competitors: parseCompetitorsJson(config.competitors),
         platforms: parsePlatformsJson(config.platforms),
+        skipBrandLookup: Boolean(config.skipBrandLookup),
         scheduleInterval: config.scheduleInterval,
         promptSetVersion: config.promptSetVersion,
         prompts: prompts.map((row) => ({
@@ -178,6 +179,7 @@ export async function getLatestResults(
       brand: config.brand,
       competitors: parseCompetitorsJson(config.competitors),
       platforms: parsePlatformsJson(config.platforms),
+      skipBrandLookup: Boolean(config.skipBrandLookup),
       scheduleInterval: config.scheduleInterval,
       promptSetVersion: config.promptSetVersion,
       prompts: prompts.map((row) => ({

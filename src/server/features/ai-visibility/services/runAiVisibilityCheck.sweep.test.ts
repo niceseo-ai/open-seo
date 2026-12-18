@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiVisibilityRepository } from "@/server/features/ai-visibility/repositories/AiVisibilityRepository";
+import type { RunDetail } from "./aiVisibilityRunDetail";
 import { runAiVisibilityCheck } from "./runAiVisibilityCheck";
 
 const mocks = vi.hoisted(() => ({
@@ -98,18 +99,9 @@ function completedCall() {
   );
 }
 
-function completedDetail(): {
-  sweep?: string;
-  models?: string[];
-  brandLookup?: Record<string, unknown>;
-} {
-  const completed = completedCall();
+function completedDetail(): RunDetail {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- stored run detail read back with JSON.parse
-  return JSON.parse(String(completed?.[1]?.detail)) as {
-    sweep?: string;
-    models?: string[];
-    brandLookup?: Record<string, unknown>;
-  };
+  return JSON.parse(String(completedCall()?.[1]?.detail)) as RunDetail;
 }
 
 describe("runAiVisibilityCheck", () => {
@@ -141,6 +133,70 @@ describe("runAiVisibilityCheck", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
+
+  it.each(["scheduled", "manual"] as const)(
+    "grades each prompt without a brand lookup for a %s prompt-only run",
+    async (trigger) => {
+      mocks.getValidatedConfig.mockResolvedValue({
+        ...config,
+        platforms: '["chat_gpt","google"]',
+        skipBrandLookup: true,
+      });
+      const prompts = [
+        { id: "one", prompt: "first" },
+        { id: "two", prompt: "second" },
+      ];
+      mocks.getActivePromptsForConfig.mockResolvedValue(prompts);
+      mocks.askJevNamed.mockResolvedValueOnce({ p: 0.01, costUsd: 0 });
+      for (const text of [config.brand, "No suggestions"]) {
+        mocks.explorePrompt.mockResolvedValueOnce({
+          results: [
+            {
+              model: "chat_gpt",
+              status: "success",
+              text,
+              brandMentioned: false,
+            },
+          ],
+        });
+      }
+
+      await runAiVisibilityCheck({
+        configId: config.id,
+        projectId: config.projectId,
+        billingCustomer,
+        trigger,
+      });
+
+      expect(mocks.getBrandLookup).not.toHaveBeenCalled();
+      expect(mocks.explorePrompt).toHaveBeenCalledTimes(prompts.length);
+      for (const { prompt } of prompts) {
+        expect(mocks.explorePrompt).toHaveBeenCalledWith(
+          expect.objectContaining({ prompt }),
+          billingCustomer,
+          { skipCacheRead: true },
+        );
+      }
+      expect(mocks.askJevNamed).toHaveBeenCalledTimes(1);
+      expect(completedCall()?.[1]).toMatchObject({
+        totalMentions: null,
+        shareOfVoicePct: null,
+        promptsChecked: 2,
+        promptsWithBrand: 1,
+      });
+      expect(completedDetail()).toMatchObject({
+        brandLookup: null,
+        brandLookupSkipped: true,
+        prompts: [
+          { results: [{ brandMentioned: true, nameSource: "literal" }] },
+          { results: [{ brandMentioned: false, nameSource: "jev" }] },
+        ],
+      });
+      expect(completedCall()?.[1]?.costNote).toContain(
+        "brand lookup skipped (prompt-only)",
+      );
+    },
+  );
 
   it.each([
     ["manual", 0],
@@ -190,6 +246,7 @@ describe("runAiVisibilityCheck", () => {
         { skipCacheRead: true },
       );
       const detail = completedDetail();
+      expect(detail.brandLookupSkipped).toBe(false);
       expect(detail.sweep).toBe("full");
       expect(detail.models).toEqual(["chat_gpt", "perplexity"]);
       expect(detail.brandLookup).not.toHaveProperty("reusedFromRunId");
@@ -200,6 +257,21 @@ describe("runAiVisibilityCheck", () => {
       expect(costNote).not.toContain("pulse");
     },
   );
+
+  it("keeps the lookup when explicitly enabled", async () => {
+    mocks.getValidatedConfig.mockResolvedValue({
+      ...config,
+      skipBrandLookup: false,
+    });
+    await runAiVisibilityCheck({
+      configId: config.id,
+      projectId: config.projectId,
+      billingCustomer,
+      trigger: "manual",
+    });
+    expect(mocks.getBrandLookup).toHaveBeenCalledTimes(1);
+    expect(completedCall()?.[1]?.totalMentions).toBe(5);
+  });
 
   it("asks no prompt engine when the config has none, and still fetches the brand lookup", async () => {
     await runAiVisibilityCheck({

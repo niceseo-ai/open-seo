@@ -54,6 +54,7 @@ async function createConfig(input: {
   brand: string;
   competitors?: string[];
   platforms?: string[];
+  skipBrandLookup?: boolean;
   scheduleInterval?: ScheduleInterval;
 }) {
   const brand = normalizeBrand(input.brand);
@@ -70,6 +71,7 @@ async function createConfig(input: {
 
   await assertNoOtherActiveConfig(input.projectId);
 
+  const skipBrandLookup = input.skipBrandLookup ?? false;
   const scheduleInterval = input.scheduleInterval ?? "manual";
   const nextRunAt = scheduleNextRunAt(scheduleInterval);
   const platforms = JSON.stringify(
@@ -84,6 +86,7 @@ async function createConfig(input: {
       isActive: true,
       competitors,
       platforms,
+      skipBrandLookup,
       scheduleInterval,
       nextRunAt,
     });
@@ -97,6 +100,7 @@ async function createConfig(input: {
     brand,
     competitors,
     platforms,
+    skipBrandLookup,
     scheduleInterval,
     promptSetVersion: 1,
     isActive: true,
@@ -113,6 +117,7 @@ async function updateConfig(
     brand?: string;
     competitors?: string[];
     platforms?: string[];
+    skipBrandLookup?: boolean;
     scheduleInterval?: ScheduleInterval;
     isActive?: boolean;
   },
@@ -139,6 +144,9 @@ async function updateConfig(
   }
   if (input.platforms !== undefined) {
     updates.platforms = JSON.stringify(input.platforms);
+  }
+  if (input.skipBrandLookup !== undefined) {
+    updates.skipBrandLookup = input.skipBrandLookup;
   }
   if (input.isActive !== undefined) {
     if (input.isActive) await assertNoOtherActiveConfig(projectId, configId);

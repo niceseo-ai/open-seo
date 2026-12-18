@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- keep the existing PostgreSQL table definitions together */
 import { sql } from "drizzle-orm";
 import {
   bigint,
@@ -492,6 +493,7 @@ export const aiVisibilityConfigs = pgTable(
     brand: text("brand").notNull(),
     competitors: text("competitors").notNull().default("[]"),
     platforms: text("platforms").notNull().default('["chat_gpt","google"]'),
+    skipBrandLookup: boolean("skip_brand_lookup").notNull().default(false),
     scheduleInterval: text("schedule_interval", {
       enum: ["weekly", "monthly", "manual"],
     })

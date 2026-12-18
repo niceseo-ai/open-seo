@@ -21,6 +21,7 @@ export const createAiVisibilityConfigSchema = z.object({
     .max(5)
     .default([]),
   platforms: z.array(platformSchema).min(1).default(["chat_gpt", "google"]),
+  skipBrandLookup: z.boolean().default(false),
   scheduleInterval: scheduleIntervalSchema.default("manual"),
 });
 
@@ -33,6 +34,7 @@ export const updateAiVisibilityConfigSchema = z.object({
     .max(5)
     .optional(),
   platforms: z.array(platformSchema).min(1).optional(),
+  skipBrandLookup: z.boolean().optional(),
   scheduleInterval: scheduleIntervalSchema.optional(),
   isActive: z.boolean().optional(),
 });
@@ -101,6 +103,7 @@ export type AiVisibilityLatestResults = {
     brand: string;
     competitors: string[];
     platforms: string[];
+    skipBrandLookup: boolean;
     scheduleInterval: z.infer<typeof scheduleIntervalSchema>;
     promptSetVersion: number;
     prompts: Array<{

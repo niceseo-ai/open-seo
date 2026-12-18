@@ -7,6 +7,8 @@ import { makeToolContext, textContent } from "./tool-test-support";
 
 const mocks = vi.hoisted(() => ({
   getProjectForOrganization: vi.fn(),
+  getConfigs: vi.fn(),
+  updateConfig: vi.fn(),
   createConfig: vi.fn(),
   getConfigWithPrompts: vi.fn(),
 }));
@@ -20,6 +22,8 @@ vi.mock(
   "@/server/features/ai-visibility/services/AiVisibilityManagementService",
   () => ({
     AiVisibilityManagementService: {
+      getConfigs: mocks.getConfigs,
+      updateConfig: mocks.updateConfig,
       createConfig: mocks.createConfig,
       getConfigWithPrompts: mocks.getConfigWithPrompts,
     },
@@ -69,7 +73,7 @@ describe("brandMismatchWarning", () => {
   });
 });
 
-describe("manage_ai_visibility_tracking create", () => {
+describe("manage_ai_visibility_tracking", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.getProjectForOrganization.mockResolvedValue({
@@ -88,6 +92,40 @@ describe("manage_ai_visibility_tracking create", () => {
       prompts: [],
       promptSetVersion: 1,
     });
+  });
+
+  it("passes prompt-only mode to create and can switch it off on update", async () => {
+    const tool = manageAiVisibilityTrackingTool;
+    const configId = "22222222-2222-4222-8222-222222222222";
+    const args = { projectId, brand: "Default", skipBrandLookup: true };
+    await tool.handler({ ...args, action: "create" }, makeToolContext());
+    expect(mocks.createConfig).toHaveBeenCalledWith(
+      expect.objectContaining(args),
+    );
+    await tool.handler(
+      { projectId, configId, action: "update", skipBrandLookup: false },
+      makeToolContext(),
+    );
+    expect(mocks.updateConfig).toHaveBeenCalledWith(
+      configId,
+      projectId,
+      expect.objectContaining({ skipBrandLookup: false }),
+    );
+  });
+
+  it("marks only prompt-only trackers in the list", async () => {
+    const base = { brand: "Default", prompts: [], scheduleInterval: "weekly" };
+    mocks.getConfigs.mockResolvedValue([
+      { ...base, id: "first", skipBrandLookup: true },
+      { ...base, id: "second", skipBrandLookup: false },
+    ]);
+    const result = await manageAiVisibilityTrackingTool.handler(
+      { projectId, action: "list" },
+      makeToolContext(),
+    );
+    expect(textContent(result)).toBe(
+      "- first brand:Default prompts:0 schedule:weekly [prompt-only]\n- second brand:Default prompts:0 schedule:weekly",
+    );
   });
 
   it("appends the mismatch warning when the brand shares no word with the project", async () => {

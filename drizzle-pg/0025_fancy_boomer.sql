@@ -1,0 +1,1 @@
+ALTER TABLE "ai_visibility_configs" ADD COLUMN "skip_brand_lookup" boolean DEFAULT false NOT NULL;
