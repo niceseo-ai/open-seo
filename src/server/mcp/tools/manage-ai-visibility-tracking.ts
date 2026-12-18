@@ -33,6 +33,12 @@ const inputSchema = {
     .max(5)
     .optional(),
   platforms: z.array(z.enum(AI_VISIBILITY_PLATFORMS)).min(1).optional(),
+  skipBrandLookup: z
+    .boolean()
+    .optional()
+    .describe(
+      "Run only the tracked prompts and skip brand lookup. Prompt checks still use credits.",
+    ),
   scheduleInterval: z.enum(["weekly", "monthly", "manual"]).optional(),
   isActive: z.boolean().optional(),
   promptId: z.string().uuid().optional(),
@@ -99,7 +105,7 @@ export const manageAiVisibilityTrackingTool = {
           : configs
               .map(
                 (c) =>
-                  `- ${c.id} brand:${c.brand} prompts:${c.prompts.length} schedule:${c.scheduleInterval}`,
+                  `- ${c.id} brand:${c.brand} prompts:${c.prompts.length} schedule:${c.scheduleInterval}${c.skipBrandLookup ? " [prompt-only]" : ""}`,
               )
               .join("\n");
       return mcpResponse({
@@ -118,6 +124,7 @@ export const manageAiVisibilityTrackingTool = {
         brand: args.brand,
         competitors: args.competitors,
         platforms: args.platforms,
+        skipBrandLookup: args.skipBrandLookup,
         scheduleInterval: args.scheduleInterval,
       });
       const full = await AiVisibilityManagementService.getConfigWithPrompts(
@@ -150,6 +157,7 @@ export const manageAiVisibilityTrackingTool = {
           brand: args.brand,
           competitors: args.competitors,
           platforms: args.platforms,
+          skipBrandLookup: args.skipBrandLookup,
           scheduleInterval: args.scheduleInterval,
           isActive: args.isActive,
         },

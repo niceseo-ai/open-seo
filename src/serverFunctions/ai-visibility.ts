@@ -58,6 +58,7 @@ export const createAiVisibilityTrackingConfig = createServerFn({
       brand: data.brand,
       competitors: data.competitors,
       platforms: data.platforms,
+      skipBrandLookup: data.skipBrandLookup,
       scheduleInterval: data.scheduleInterval,
     });
     return AiVisibilityManagementService.getConfigWithPrompts(
@@ -79,6 +80,7 @@ export const updateAiVisibilityTrackingConfig = createServerFn({
         brand: data.brand,
         competitors: data.competitors,
         platforms: data.platforms,
+        skipBrandLookup: data.skipBrandLookup,
         scheduleInterval: data.scheduleInterval,
         isActive: data.isActive,
       },

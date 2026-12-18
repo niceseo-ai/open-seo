@@ -136,7 +136,61 @@ describe("AiVisibilityManagementService", () => {
     });
 
     expect(mocks.createConfig).toHaveBeenCalledWith(
-      expect.objectContaining({ scheduleInterval: "manual", nextRunAt: null }),
+      expect.objectContaining({
+        scheduleInterval: "manual",
+        nextRunAt: null,
+        skipBrandLookup: false,
+      }),
+    );
+  });
+
+  it("enables prompt-only checks on creation and reactivation", async () => {
+    const input = {
+      projectId: config.projectId,
+      brand: config.brand,
+      skipBrandLookup: true,
+    };
+    mocks.getConfigByProjectBrand
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ ...config, isActive: false });
+    await AiVisibilityManagementService.createConfig(input);
+    expect(mocks.createConfig).toHaveBeenCalledWith(
+      expect.objectContaining(input),
+    );
+    await AiVisibilityManagementService.createConfig(input);
+    expect(mocks.updateConfig).toHaveBeenCalledWith(
+      config.id,
+      config.projectId,
+      expect.objectContaining({ isActive: true, skipBrandLookup: true }),
+    );
+  });
+
+  it.each([true, false])(
+    "sets skipBrandLookup to %s on update",
+    async (skipBrandLookup) => {
+      await AiVisibilityManagementService.updateConfig(
+        config.id,
+        config.projectId,
+        { skipBrandLookup },
+      );
+      expect(mocks.updateConfig).toHaveBeenCalledWith(
+        config.id,
+        config.projectId,
+        { skipBrandLookup },
+      );
+    },
+  );
+
+  it("leaves the lookup setting alone on unrelated updates", async () => {
+    await AiVisibilityManagementService.updateConfig(
+      config.id,
+      config.projectId,
+      { competitors: [] },
+    );
+    expect(mocks.updateConfig).toHaveBeenCalledWith(
+      config.id,
+      config.projectId,
+      { competitors: "[]" },
     );
   });
 

@@ -46,6 +46,7 @@ export async function aiVisibilityRequestFingerprint(input: {
     brand: string;
     competitors: string;
     platforms: string;
+    skipBrandLookup?: boolean;
     promptSetVersion: number;
     scheduleInterval: string;
     isActive: boolean;
@@ -65,6 +66,7 @@ export async function aiVisibilityRequestFingerprint(input: {
     brand: config.brand,
     competitors: config.competitors,
     platforms: config.platforms,
+    skipBrandLookup: Boolean(config.skipBrandLookup),
     promptSetVersion: config.promptSetVersion,
     scheduleInterval: config.scheduleInterval,
     isActive: config.isActive,
@@ -73,7 +75,7 @@ export async function aiVisibilityRequestFingerprint(input: {
     languageCode: project.languageCode,
     prompts: input.prompts
       .map(({ id, prompt }) => ({ id, prompt }))
-      .sort((a, b) => a.id.localeCompare(b.id)),
+      .toSorted((a, b) => a.id.localeCompare(b.id)),
   };
   const bytes = await crypto.subtle.digest(
     "SHA-256",

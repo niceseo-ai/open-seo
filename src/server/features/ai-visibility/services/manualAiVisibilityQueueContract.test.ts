@@ -23,6 +23,17 @@ const snapshot = {
 };
 
 describe("aiVisibilityRequestFingerprint", () => {
+  it("binds the lookup mode and treats an omitted setting as false", async () => {
+    const fingerprint = (skipBrandLookup: boolean) =>
+      aiVisibilityRequestFingerprint({
+        ...snapshot,
+        config: { ...snapshot.config, skipBrandLookup },
+      });
+    const original = await aiVisibilityRequestFingerprint(snapshot);
+    expect(await fingerprint(false)).toBe(original);
+    expect(await fingerprint(true)).not.toBe(original);
+  });
+
   it.each(["id", "projectId"])("binds the config %s", async (field) => {
     const before = await aiVisibilityRequestFingerprint(snapshot);
     const after = await aiVisibilityRequestFingerprint({

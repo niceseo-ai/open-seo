@@ -21,7 +21,8 @@ export type RunDetail = {
     shareOfVoicePct: number | null;
     perPlatform: BrandLookupResult["perPlatform"];
     topCitedSources: BrandLookupResult["topPages"];
-  };
+  } | null;
+  brandLookupSkipped?: boolean;
   prompts: Array<{
     promptId: string;
     prompt: string;
@@ -79,6 +80,7 @@ export function countPrompts(promptResults: RunDetail["prompts"]) {
 // mislabels in one direction or the other — say so honestly in both cases.
 export function buildCostNote(input: {
   promptExplorerCalls: number;
+  skipBrandLookup?: boolean;
   models: PromptExplorerModel[];
 }): string {
   const promptPart =
@@ -86,7 +88,9 @@ export function buildCostNote(input: {
       ? null
       : `${input.promptExplorerCalls} prompt check(s): fresh (cache skipped)`;
   const prefix = `full sweep (${input.models.length} engine(s): ${input.models.join(", ")})`;
-  const brandLabel = "brand lookup cache/paid uncertain";
+  const brandLabel = input.skipBrandLookup
+    ? "brand lookup skipped (prompt-only)"
+    : "brand lookup cache/paid uncertain";
   return promptPart
     ? `${prefix}; ${brandLabel}; ${promptPart}`
     : `${prefix}; ${brandLabel}`;

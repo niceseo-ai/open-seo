@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- these queries share one in-memory database fixture */
 import { createClient, type Client } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
 import {
@@ -44,6 +45,7 @@ beforeAll(async () => {
       brand TEXT NOT NULL,
       competitors TEXT NOT NULL DEFAULT '[]',
       platforms TEXT NOT NULL DEFAULT '["chat_gpt","google"]',
+      skip_brand_lookup INTEGER NOT NULL DEFAULT 0,
       schedule_interval TEXT NOT NULL DEFAULT 'weekly',
       prompt_set_version INTEGER NOT NULL DEFAULT 1,
       is_active INTEGER NOT NULL DEFAULT 1,
@@ -124,7 +126,14 @@ describe("AiVisibilityRepository queries", () => {
     const due = await AiVisibilityRepository.getDueConfigsWithOrganization(
       "2026-02-01T00:00:00.000Z",
     );
-    expect(due.map((row) => row.id)).toEqual(["config_1"]);
+    expect(due).toMatchObject([{ id: "config_1", skipBrandLookup: false }]);
+    await AiVisibilityRepository.updateConfig("config_1", "project_1", {
+      skipBrandLookup: true,
+    });
+    const updated = await AiVisibilityRepository.getDueConfigsWithOrganization(
+      "2026-02-01T00:00:00.000Z",
+    );
+    expect(updated).toMatchObject([{ id: "config_1", skipBrandLookup: true }]);
   });
 
   it("blocks a second in-flight run for the same config", async () => {
@@ -470,7 +479,7 @@ describe("manual queue persistence and ownership", () => {
     });
     const row =
       await AiVisibilityRepository.getLatestAttemptForConfig("config_1");
-    expect(Object.keys(row!).sort()).toEqual([
+    expect(Object.keys(row).toSorted()).toEqual([
       "createdAt",
       "error",
       "finishedAt",
