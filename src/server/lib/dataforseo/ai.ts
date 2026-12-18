@@ -265,19 +265,39 @@ type LlmResponseModelSlug = "chat_gpt" | "claude" | "gemini" | "perplexity";
 
 /**
  * Accepted `model_name` values per slug, mirroring DataForSEO's
- * `/ai_optimization/{model}/llm_responses/models` catalog (verified 2026-06-30).
+ * `/ai_optimization/{model}/llm_responses/models` catalog (verified 2026-12-18).
  * We validate against this before dispatching because DataForSEO BILLS a task
- * that fails with `Invalid Field: 'model_name'` — a stale or mistyped model name
- * would otherwise pay for a guaranteed-rejected call. DataForSEO resolves a
- * basic alias (e.g. `claude-sonnet-4-5`) to its latest dated version.
+ * that fails with `Invalid Field: 'model_name'` (status 40501) — a stale or
+ * mistyped model name would otherwise pay for a guaranteed-rejected call.
  */
 const ACCEPTED_LLM_MODEL_NAMES: Record<
   LlmResponseModelSlug,
   ReadonlySet<string>
 > = {
-  chat_gpt: new Set(["gpt-5"]),
-  claude: new Set(["claude-sonnet-4-5", "claude-sonnet-4-6"]),
-  gemini: new Set(["gemini-2.5-pro"]),
+  chat_gpt: new Set([
+    "gpt-5.4-mini",
+    "gpt-5.4-nano",
+    "gpt-5.4",
+    "gpt-5.5",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.2-sol",
+  ]),
+  claude: new Set([
+    "claude-sonnet-4-6",
+    "claude-sonnet-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-4-5",
+    "claude-haiku-5-5",
+  ]),
+  gemini: new Set([
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro-preview",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+  ]),
   perplexity: new Set(["sonar-reasoning-pro", "sonar-pro", "sonar"]),
 };
 

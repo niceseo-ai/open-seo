@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import type { LlmResponseResult } from "@/server/lib/dataforseoLlmSchemas";
 import type { PromptExplorerModel } from "@/types/schemas/ai-search";
 
@@ -38,7 +39,7 @@ function response(
   annotations: Array<{ title?: string; url?: string }>,
 ): LlmResponseResult {
   return {
-    model_name: "gpt-5",
+    model_name: "gpt-5.4-mini",
     web_search: true,
     items: [
       {
@@ -192,7 +193,7 @@ describe("explorePrompt cache read", () => {
   const cachedAnswer = {
     status: "success",
     model: "chat_gpt",
-    modelName: "gpt-5",
+    modelName: "gpt-5.4-mini",
     text: "cached answer",
     citations: [],
     fanOutQueries: [],
@@ -214,7 +215,7 @@ describe("explorePrompt cache read", () => {
   // run inside the 7-day TTL would replay last week's text (NIC-1008).
   it("asks upstream and refreshes the cache when skipCacheRead is set", async () => {
     getCached.mockResolvedValueOnce(cachedAnswer);
-    llmResponse.mockResolvedValueOnce(llmPayload("gpt-5"));
+    llmResponse.mockResolvedValueOnce(llmPayload("gpt-5.4-mini"));
 
     const result = await explorePrompt(input, billingCustomer, {
       skipCacheRead: true,
@@ -230,5 +231,112 @@ describe("explorePrompt cache read", () => {
       expect.anything(),
     );
     expect(result.results[0]).toMatchObject({ text: "hi" });
+  });
+});
+
+describe("explorePrompt live DataForSEO models", () => {
+  const billingCustomer = {
+    organizationId: "org_123",
+    userId: "user_123",
+    userEmail: "a@example.com",
+    projectId: "project_1",
+  };
+
+  it("sends the live default model for each platform", async () => {
+    llmResponse.mockResolvedValue(llmPayload("sonar-reasoning-pro"));
+
+    await explorePrompt(
+      {
+        projectId: "project_1",
+        prompt: "best tools",
+        models: ["chat_gpt", "claude", "gemini", "perplexity"],
+        webSearch: true,
+      },
+      billingCustomer,
+    );
+
+    expect(llmResponse).toHaveBeenCalledTimes(4);
+    expect(llmResponse).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelSlug: "chat_gpt",
+        modelName: "gpt-5.4-mini",
+      }),
+    );
+    expect(llmResponse).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelSlug: "claude",
+        modelName: "claude-sonnet-4-6",
+      }),
+    );
+    expect(llmResponse).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelSlug: "gemini",
+        modelName: "gemini-3.8-flash",
+      }),
+    );
+    expect(llmResponse).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelSlug: "perplexity",
+        modelName: "sonar-reasoning-pro",
+      }),
+    );
+  });
+
+  it("logs a sanitized 40501 diagnostic and keeps the client message generic", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const secret =
+      "40501 Invalid Field: 'model_name'. https://api.dataforseo.com/v3/ai_optimization/chat_gpt/llm_responses/live token=super-secret-token";
+    llmResponse.mockRejectedValueOnce(
+      new DataforseoChargedTaskError(
+        secret,
+        {
+          path: ["v3", "ai_optimization", "chat_gpt", "llm_responses", "live"],
+          costUsd: 0.01,
+        },
+        true,
+      ),
+    );
+
+    try {
+      const result = await explorePrompt(
+        {
+          projectId: "project_1",
+          prompt: "best tools",
+          models: ["chat_gpt"],
+          webSearch: true,
+        },
+        billingCustomer,
+      );
+
+      expect(result.results[0]).toEqual({
+        status: "error",
+        model: "chat_gpt",
+        errorCode: "UPSTREAM_ERROR",
+        message: "This model is temporarily unavailable. Please try again.",
+      });
+      expect(errorSpy).toHaveBeenCalledWith(
+        "ai-search.prompt-response.chat_gpt.error",
+        {
+          code: "INTERNAL_ERROR",
+          statusCode: 40501,
+          errorCode: "40501",
+        },
+      );
+      const logged = errorSpy.mock.calls
+        .flat()
+        .map((entry) =>
+          entry instanceof Error
+            ? `${entry.name} ${entry.message}`
+            : JSON.stringify(entry),
+        )
+        .join("\n");
+      expect(logged).toContain("40501");
+      expect(logged).not.toContain("super-secret-token");
+      expect(logged).not.toContain("https://");
+      expect(logged).not.toContain("llm_responses");
+      expect(logged).not.toContain("0.01");
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
