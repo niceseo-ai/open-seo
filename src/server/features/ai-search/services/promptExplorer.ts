@@ -1,6 +1,7 @@
 import { waitUntil } from "cloudflare:workers";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import { createDataforseoClient } from "@/server/lib/dataforseo";
+import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import type { LlmResponseResult } from "@/server/lib/dataforseoLlmSchemas";
 import { AppError } from "@/server/lib/errors";
 import {
@@ -39,7 +40,7 @@ const PROMPT_RESPONSE_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 /**
  * Hard cap on response length. Set to the DataForSEO per-call maximum because
- * reasoning models (gpt-5, gemini-2.5-pro) count hidden chain-of-thought
+ * reasoning models (gpt-5.4-mini, gemini-3.8-flash) count hidden chain-of-thought
  * tokens against this budget — at 1024 ChatGPT regularly burns the whole
  * budget on reasoning and returns a near-empty visible message.
  */
@@ -148,12 +149,13 @@ async function runModel(
 }
 
 // Each value must be a member of ACCEPTED_LLM_MODEL_NAMES in dataforseo/ai.ts,
-// which mirrors DataForSEO's llm_responses/models catalog. DataForSEO dropped
-// the Claude Sonnet 4.0 family, so we target the 4.5 alias (latest dated 4.5).
+// which mirrors DataForSEO's llm_responses/models catalog (verified 2026-12-18).
+// Defaults are live web-search + reasoning models. systemPromptV stays 5
+// because the default model id is not part of the cache key.
 const MODEL_NAMES: Record<PromptExplorerModel, string> = {
-  chat_gpt: "gpt-5",
-  claude: "claude-sonnet-4-5",
-  gemini: "gemini-2.5-pro",
+  chat_gpt: "gpt-5.4-mini",
+  claude: "claude-sonnet-4-6",
+  gemini: "gemini-3.8-flash",
   perplexity: "sonar-reasoning-pro",
 };
 
@@ -288,6 +290,52 @@ function normalizePromptForCache(prompt: string): string {
   return prompt.trim().replace(/\s+/g, " ");
 }
 
+const INVALID_FIELD_HINT_RE = /invalid field|\b40501\b/i;
+
+function reasonText(reason: unknown): string {
+  if (reason instanceof Error) return reason.message;
+  if (typeof reason === "string") return reason;
+  return "";
+}
+
+function readStatusCode(reason: object): number | null {
+  if (
+    "statusCode" in reason &&
+    typeof reason.statusCode === "number" &&
+    Number.isFinite(reason.statusCode)
+  ) {
+    return reason.statusCode;
+  }
+  if (
+    "status_code" in reason &&
+    typeof reason.status_code === "number" &&
+    Number.isFinite(reason.status_code)
+  ) {
+    return reason.status_code;
+  }
+  return null;
+}
+
+function sanitizedPromptErrorLog(reason: unknown): {
+  code: string | null;
+  statusCode: number | null;
+  errorCode: "40501" | null;
+} {
+  const explicitStatus =
+    typeof reason === "object" && reason !== null
+      ? readStatusCode(reason)
+      : null;
+  const invalidField =
+    (reason instanceof DataforseoChargedTaskError && reason.isInvalidField) ||
+    explicitStatus === 40501 ||
+    INVALID_FIELD_HINT_RE.test(reasonText(reason));
+  return {
+    code: reason instanceof AppError ? reason.code : null,
+    statusCode: explicitStatus ?? (invalidField ? 40501 : null),
+    errorCode: invalidField ? "40501" : null,
+  };
+}
+
 function mapErrorToResult(
   model: PromptExplorerModel,
   reason: unknown,
@@ -302,10 +350,13 @@ function mapErrorToResult(
     throw reason;
   }
 
-  // Log full upstream detail server-side; surface only a generic message to
-  // the client. Upstream error bodies sometimes echo request paths or
-  // diagnostic fields we don't want to leak to the browser.
-  console.error(`ai-search.prompt-response.${model}.error:`, reason);
+  // Server log is codes only. Upstream messages and DataForSEO charged-task
+  // errors can echo request paths, prompts, or tokens; the client still sees
+  // only the generic message below.
+  console.error(
+    `ai-search.prompt-response.${model}.error`,
+    sanitizedPromptErrorLog(reason),
+  );
 
   return {
     status: "error" as const,
