@@ -49,6 +49,23 @@ describe("DataForSEO OnPage transport", () => {
   });
 });
 
+describe("DataForSEO AI Optimization transport", () => {
+  it("does not retry a ChatGPT LLM Responses Live HTTP 503", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response("upstream failure", { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      aiOptimizationApi().chatGptLlmResponsesLive([]),
+    ).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      "https://api.dataforseo.com/v3/ai_optimization/chat_gpt/llm_responses/live",
+    );
+  });
+});
+
 describe("DataForSEO task_post transport", () => {
   // A 5xx, then a 200. A replay would succeed and bill the same batch twice.
   function failOnceThenAccept() {
