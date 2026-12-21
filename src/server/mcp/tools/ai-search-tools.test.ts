@@ -106,7 +106,7 @@ const promptExplorerFixture: PromptExplorerResult = {
     {
       status: "success",
       model: "chat_gpt",
-      modelName: "gpt-5",
+      modelName: "gpt-5.4-mini",
       text: "Acme is often mentioned among leading tools.",
       citations: [
         {

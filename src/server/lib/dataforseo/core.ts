@@ -150,5 +150,6 @@ export const onPageApi = () => new OnPageApi(API_BASE, http(undefined, 0));
 export const appendixApi = () => new AppendixApi(API_BASE, http());
 export const backlinksApi = (classify?: DataforseoErrorClassifier) =>
   new BacklinksApi(API_BASE, http(classify));
+// AI Optimization Live POSTs are billed per request. A 5xx does not prove the charge was skipped.
 export const aiOptimizationApi = (classify?: DataforseoErrorClassifier) =>
-  new AiOptimizationApi(API_BASE, http(classify));
+  new AiOptimizationApi(API_BASE, http(classify, 0));
