@@ -36,20 +36,44 @@ const config = {
   createdAt: "2026-01-01T00:00:00.000Z",
 };
 
-const exportRun = (
+const provedModelDetail = (extra: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    models: ["chat_gpt"],
+    resolvedModels: { chat_gpt: "gpt-6-luna" },
+    prompts: [
+      {
+        results: [
+          { status: "success", model: "chat_gpt", modelName: "gpt-6-luna" },
+        ],
+      },
+    ],
+    ...extra,
+  });
+
+const trendRun = (
   id: string,
-  sweep: string | null,
-  totalMentions: number,
+  finishedAt: string,
+  overrides: Record<string, unknown> = {},
 ) => ({
   id,
-  finishedAt: `2026-03-0${totalMentions}T00:00:00.000Z`,
+  finishedAt,
   promptSetVersion: 2,
-  totalMentions,
-  shareOfVoicePct: null,
-  promptsWithBrand: 0,
-  promptsChecked: 1,
-  detail: sweep ? JSON.stringify({ sweep }) : JSON.stringify({}),
+  totalMentions: 10,
+  shareOfVoicePct: 15,
+  promptsWithBrand: 2,
+  promptsChecked: 5,
+  detail: provedModelDetail(),
+  ...overrides,
 });
+
+const exportRun = (id: string, sweep: string | null, totalMentions: number) =>
+  trendRun(id, `2026-03-0${totalMentions}T00:00:00.000Z`, {
+    totalMentions,
+    shareOfVoicePct: null,
+    promptsWithBrand: 0,
+    promptsChecked: 1,
+    detail: sweep ? provedModelDetail({ sweep }) : JSON.stringify({}),
+  });
 
 describe("aiVisibilityResults", () => {
   beforeEach(() => {
@@ -118,24 +142,12 @@ describe("aiVisibilityResults", () => {
 
   it("computes deltas only for the same promptSetVersion", async () => {
     mocks.getCompletedRunsForConfig.mockResolvedValue([
-      {
-        id: "run_2",
-        finishedAt: "2026-02-02T00:00:00.000Z",
-        promptSetVersion: 2,
+      trendRun("run_2", "2026-02-02T00:00:00.000Z", {
         totalMentions: 12,
         shareOfVoicePct: 20,
         promptsWithBrand: 3,
-        promptsChecked: 5,
-      },
-      {
-        id: "run_1",
-        finishedAt: "2026-02-01T00:00:00.000Z",
-        promptSetVersion: 1,
-        totalMentions: 10,
-        shareOfVoicePct: 15,
-        promptsWithBrand: 2,
-        promptsChecked: 5,
-      },
+      }),
+      trendRun("run_1", "2026-02-01T00:00:00.000Z", { promptSetVersion: 1 }),
     ]);
 
     const trend = await getTrend("project_1");
@@ -145,24 +157,12 @@ describe("aiVisibilityResults", () => {
 
   it("computes deltas between consecutive same-version runs", async () => {
     mocks.getCompletedRunsForConfig.mockResolvedValue([
-      {
-        id: "run_2",
-        finishedAt: "2026-02-02T00:00:00.000Z",
-        promptSetVersion: 2,
+      trendRun("run_2", "2026-02-02T00:00:00.000Z", {
         totalMentions: 12,
         shareOfVoicePct: 20,
         promptsWithBrand: 3,
-        promptsChecked: 5,
-      },
-      {
-        id: "run_1",
-        finishedAt: "2026-02-01T00:00:00.000Z",
-        promptSetVersion: 2,
-        totalMentions: 10,
-        shareOfVoicePct: 15,
-        promptsWithBrand: 2,
-        promptsChecked: 5,
-      },
+      }),
+      trendRun("run_1", "2026-02-01T00:00:00.000Z"),
     ]);
 
     const trend = await getTrend("project_1");
@@ -175,81 +175,49 @@ describe("aiVisibilityResults", () => {
   });
 
   it("reads sweep from detail and treats a missing or invalid value as legacy", async () => {
-    const run = {
-      id: "run_1",
-      finishedAt: "2026-02-02T00:00:00.000Z",
+    const run = trendRun("run_1", "2026-02-02T00:00:00.000Z", {
       totalMentions: 4,
       shareOfVoicePct: 10,
       promptsWithBrand: 1,
       promptsChecked: 2,
-      promptSetVersion: 2,
       costNote: null,
       error: null,
-    };
-    mocks.getLatestCompletedRunForConfig.mockResolvedValue({
-      ...run,
-      detail: JSON.stringify({ sweep: "pulse" }),
     });
-    await expect(getLatestResults("project_1")).resolves.toMatchObject({
-      latestRun: { sweep: "pulse" },
-    });
-
-    mocks.getLatestCompletedRunForConfig.mockResolvedValue({
-      ...run,
-      detail: JSON.stringify({ sweep: "full" }),
-    });
-    await expect(getLatestResults("project_1")).resolves.toMatchObject({
-      latestRun: { sweep: "full" },
-    });
-
-    for (const detail of [
-      null,
-      "not-json",
-      JSON.stringify({ sweep: "other" }),
-      "{}",
-    ]) {
+    for (const [detail, expected] of [
+      [JSON.stringify({ sweep: "pulse" }), "pulse"],
+      [JSON.stringify({ sweep: "full" }), "full"],
+      [null, "legacy"],
+      ["not-json", "legacy"],
+      [JSON.stringify({ sweep: "other" }), "legacy"],
+      ["{}", "legacy"],
+    ] as const) {
       mocks.getLatestCompletedRunForConfig.mockResolvedValue({
         ...run,
         detail,
       });
       await expect(getLatestResults("project_1")).resolves.toMatchObject({
-        latestRun: { sweep: "legacy" },
+        latestRun: { sweep: expected },
       });
     }
   });
 
   it("computes a delta against the next older run with the same sweep", async () => {
     mocks.getCompletedRunsForConfig.mockResolvedValue([
-      {
-        id: "full_new",
-        finishedAt: "2026-03-03T00:00:00.000Z",
-        promptSetVersion: 2,
+      trendRun("full_new", "2026-03-03T00:00:00.000Z", {
         totalMentions: 12,
         shareOfVoicePct: 20,
         promptsWithBrand: 3,
-        promptsChecked: 5,
-        detail: JSON.stringify({ sweep: "full" }),
-      },
-      {
-        id: "pulse_mid",
-        finishedAt: "2026-03-02T00:00:00.000Z",
-        promptSetVersion: 2,
+        detail: provedModelDetail({ sweep: "full" }),
+      }),
+      trendRun("pulse_mid", "2026-03-02T00:00:00.000Z", {
         totalMentions: 99,
         shareOfVoicePct: 1,
         promptsWithBrand: 0,
-        promptsChecked: 5,
-        detail: JSON.stringify({ sweep: "pulse" }),
-      },
-      {
-        id: "full_old",
-        finishedAt: "2026-03-01T00:00:00.000Z",
-        promptSetVersion: 2,
-        totalMentions: 10,
-        shareOfVoicePct: 15,
-        promptsWithBrand: 2,
-        promptsChecked: 5,
-        detail: JSON.stringify({ sweep: "full" }),
-      },
+        detail: provedModelDetail({ sweep: "pulse" }),
+      }),
+      trendRun("full_old", "2026-03-01T00:00:00.000Z", {
+        detail: provedModelDetail({ sweep: "full" }),
+      }),
     ]);
 
     const trend = await getTrend("project_1");
@@ -266,10 +234,7 @@ describe("aiVisibilityResults", () => {
 
   it("bases the agency export on the newest completed run that is not a pulse", async () => {
     mocks.getCompletedRunsForConfig.mockResolvedValue([
-      {
-        id: "pulse_run",
-        finishedAt: "2026-03-02T00:00:00.000Z",
-        promptSetVersion: 2,
+      trendRun("pulse_run", "2026-03-02T00:00:00.000Z", {
         totalMentions: 1,
         shareOfVoicePct: 1,
         promptsWithBrand: 0,
@@ -278,20 +243,16 @@ describe("aiVisibilityResults", () => {
           sweep: "pulse",
           brandLookup: { partialMentions: false },
         }),
-      },
-      {
-        id: "full_run",
-        finishedAt: "2026-03-01T00:00:00.000Z",
-        promptSetVersion: 2,
+      }),
+      trendRun("full_run", "2026-03-01T00:00:00.000Z", {
         totalMentions: 8,
         shareOfVoicePct: 22,
         promptsWithBrand: 3,
-        promptsChecked: 5,
         detail: JSON.stringify({
           sweep: "full",
           brandLookup: { partialMentions: true },
         }),
-      },
+      }),
     ]);
 
     await expect(getAgencyExportBlock("project_1")).resolves.toEqual({
@@ -450,7 +411,11 @@ describe("manual attempt status privacy", () => {
 describe("trend with an undecided name check", () => {
   it("shows no brand change, not a drop, when the newer run's name check was undecided", async () => {
     mocks.getConfigsForProject.mockResolvedValue([config]);
-    const run = { finishedAt: "2026-02-01T00:00:00.000Z", promptSetVersion: 2 };
+    const run = {
+      finishedAt: "2026-02-01T00:00:00.000Z",
+      promptSetVersion: 2,
+      detail: provedModelDetail(),
+    };
     mocks.getCompletedRunsForConfig.mockResolvedValue([
       // Jev was down: 3 questions undecided, so the named count is unknown.
       { ...run, id: "run_2", promptsWithBrand: null, promptsChecked: 2 },

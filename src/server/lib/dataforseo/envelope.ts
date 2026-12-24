@@ -26,6 +26,8 @@ export type DataforseoApiResponse<T> = {
  * metadata on the failed task.
  */
 export class DataforseoChargedTaskError extends AppError {
+  public readonly statusCode?: number;
+
   constructor(
     message: string,
     public readonly billing: DataforseoApiCallCost,
@@ -36,9 +38,17 @@ export class DataforseoChargedTaskError extends AppError {
      * a non-reportable VALIDATION_ERROR.
      */
     public readonly isInvalidField = false,
+    statusCode?: number,
   ) {
-    super("INTERNAL_ERROR", message);
+    super(
+      "INTERNAL_ERROR",
+      message,
+      typeof statusCode === "number" && Number.isInteger(statusCode)
+        ? { provider: "dataforseo", providerStatus: String(statusCode) }
+        : undefined,
+    );
     this.name = "DataforseoChargedTaskError";
+    this.statusCode = statusCode;
   }
 }
 
@@ -168,9 +178,17 @@ export function assertOk<T extends DataforseoTaskLike>(
 
   if (response.status_code !== 20000) {
     const message = response.status_message || "DataForSEO request failed";
+    const details =
+      typeof response.status_code === "number" &&
+      Number.isInteger(response.status_code)
+        ? {
+            provider: "dataforseo",
+            providerStatus: String(response.status_code),
+          }
+        : undefined;
     throw (
       classify?.(response.status_code, message, classifyPath ?? "") ??
-      new AppError("INTERNAL_ERROR", message)
+      new AppError("INTERNAL_ERROR", message, details)
     );
   }
 
@@ -194,9 +212,14 @@ export function assertOk<T extends DataforseoTaskLike>(
         detailedMessage,
         billing,
         INVALID_FIELD_MESSAGE_RE.test(message),
+        task.status_code,
       );
 
-    throw new AppError("INTERNAL_ERROR", detailedMessage);
+    const details =
+      typeof task.status_code === "number" && Number.isInteger(task.status_code)
+        ? { provider: "dataforseo", providerStatus: String(task.status_code) }
+        : undefined;
+    throw new AppError("INTERNAL_ERROR", detailedMessage, details);
   }
 
   return task;

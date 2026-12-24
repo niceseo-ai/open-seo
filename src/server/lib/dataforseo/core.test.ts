@@ -106,4 +106,19 @@ describe("DataForSEO task_post transport", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it.each([501, 505])(
+    "does not retry a read on permanent HTTP %i",
+    async (status) => {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response("permanent error", { status }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(
+        serpApi().googleOrganicTaskGetAdvanced("task-1"),
+      ).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
 });

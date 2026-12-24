@@ -35,6 +35,8 @@ const run = {
   promptsWithBrand: 1,
   detail: JSON.stringify({
     sweep: "full",
+    models: ["chat_gpt"],
+    resolvedModels: { chat_gpt: "gpt-6-luna" },
     brandLookup: null,
     brandLookupSkipped: true,
     prompts: [
@@ -42,7 +44,12 @@ const run = {
         promptId: "one",
         prompt: "first",
         results: [
-          { model: "chat_gpt", status: "success", brandMentioned: true },
+          {
+            model: "chat_gpt",
+            modelName: "gpt-6-luna",
+            status: "success",
+            brandMentioned: true,
+          },
         ],
       },
     ],
@@ -71,7 +78,25 @@ describe("prompt-only results", () => {
         totalMentions: 5,
         shareOfVoicePct: 10,
         promptsWithBrand: 0,
-        detail: JSON.stringify({ sweep: "full" }),
+        detail: JSON.stringify({
+          sweep: "full",
+          models: ["chat_gpt"],
+          resolvedModels: { chat_gpt: "gpt-6-luna" },
+          prompts: [
+            {
+              promptId: "one",
+              prompt: "first",
+              results: [
+                {
+                  model: "chat_gpt",
+                  modelName: "gpt-6-luna",
+                  status: "success",
+                  brandMentioned: false,
+                },
+              ],
+            },
+          ],
+        }),
       },
     ]);
     const metrics = {

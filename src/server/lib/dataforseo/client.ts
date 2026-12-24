@@ -202,7 +202,7 @@ async function meterDataforseoCall<T>(
       // (costUsd > 0), fall through to the normal charge + capture path so the
       // spend stays metered and visible instead of silently eaten.
       if (error.isInvalidField && error.billing.costUsd <= 0) {
-        throw new AppError("VALIDATION_ERROR", error.message);
+        throw new AppError("VALIDATION_ERROR", error.message, error.details);
       }
       await trackDataforseoCost({
         customer,

@@ -258,7 +258,10 @@ export const promptExplorerModelResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("error"),
     model: promptExplorerModelSchema,
+    modelName: z.string().nullable().optional(),
     errorCode: z.literal("UPSTREAM_ERROR"),
+    upstreamStatusCode: z.number().int().nullable().optional(),
+    upstreamErrorCode: z.string().nullable().optional(),
     message: z.string(),
   }),
 ]);

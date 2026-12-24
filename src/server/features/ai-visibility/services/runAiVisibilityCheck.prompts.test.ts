@@ -61,6 +61,10 @@ vi.mock("@/server/features/ai-search/services/brandLookup", () => ({
 vi.mock("@/server/features/ai-search/services/promptExplorer", () => ({
   explorePrompt: mocks.explorePrompt,
 }));
+vi.mock("@/server/lib/dataforseo/llm-models", () => ({
+  resolveLatestLlmModelName: vi.fn(async () => "gpt-6-luna"),
+  isKnownLlmModelName: vi.fn(async () => true),
+}));
 vi.mock("./aiVisibilityReconciler", () => ({
   reclaimStaleRunsForConfig: mocks.reclaimStaleRunsForConfig,
 }));
@@ -87,6 +91,16 @@ const config = {
   lastRunAt: null,
   nextRunAt: null,
   createdAt: "2026-01-01T00:00:00.000Z",
+};
+
+const transient503Cell = {
+  model: "chat_gpt",
+  status: "error",
+  modelName: "gpt-6-luna",
+  errorCode: "UPSTREAM_ERROR",
+  upstreamStatusCode: 503,
+  upstreamErrorCode: "UPSTREAM_UNAVAILABLE",
+  message: "This model is temporarily unavailable. Please try again.",
 };
 
 describe("runAiVisibilityCheck", () => {
@@ -173,16 +187,7 @@ describe("runAiVisibilityCheck", () => {
         prompt: "errored",
         highlightBrand: "Acme",
         fetchedAt: new Date().toISOString(),
-        results: [
-          {
-            model: "chat_gpt",
-            status: "error",
-            error: "upstream failed",
-            response: null,
-            citations: [],
-            brandMentioned: null,
-          },
-        ],
+        results: [transient503Cell],
       })
       // the errored question is asked once more; that retry throws
       .mockRejectedValueOnce(new Error("retry unavailable"));
@@ -219,16 +224,7 @@ describe("runAiVisibilityCheck", () => {
       prompt: "x",
       highlightBrand: "Acme",
       fetchedAt: new Date().toISOString(),
-      results: [
-        {
-          model: "chat_gpt",
-          status: "error",
-          error: "model temporarily unavailable",
-          response: null,
-          citations: [],
-          brandMentioned: null,
-        },
-      ],
+      results: [transient503Cell],
     };
     const answered = {
       ...failed,

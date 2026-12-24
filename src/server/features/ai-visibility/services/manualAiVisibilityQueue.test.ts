@@ -55,6 +55,10 @@ vi.mock("@/server/features/ai-search/services/brandLookup", () => ({
 vi.mock("@/server/features/ai-search/services/promptExplorer", () => ({
   explorePrompt: mocks.explore,
 }));
+vi.mock("@/server/lib/dataforseo/llm-models", () => ({
+  resolveLatestLlmModelName: vi.fn(async () => "gpt-6-luna"),
+  isKnownLlmModelName: vi.fn(async () => true),
+}));
 vi.mock("./jevBrandName", () => ({
   askJevNamed: vi.fn(async () => ({ p: 1, costUsd: 0 })),
 }));

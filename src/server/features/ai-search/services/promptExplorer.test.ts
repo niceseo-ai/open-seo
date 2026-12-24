@@ -1,11 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import type { LlmResponseResult } from "@/server/lib/dataforseoLlmSchemas";
 import type { PromptExplorerModel } from "@/types/schemas/ai-search";
 
 vi.mock("cloudflare:workers", () => ({ waitUntil: vi.fn() }));
 
-const { llmResponse, buildCacheKey, getCached, setCached } = vi.hoisted(() => ({
+const {
+  llmResponse,
+  buildCacheKey,
+  getCached,
+  setCached,
+  resolveLatestLlmModelName,
+} = vi.hoisted(() => ({
   llmResponse: vi.fn(),
   buildCacheKey: vi.fn(
     async (prefix: string, params: Record<string, unknown>) => {
@@ -15,12 +21,25 @@ const { llmResponse, buildCacheKey, getCached, setCached } = vi.hoisted(() => ({
   ),
   getCached: vi.fn<() => Promise<unknown>>(async () => null),
   setCached: vi.fn(async () => undefined),
+  resolveLatestLlmModelName: vi.fn(async (slug: PromptExplorerModel) => {
+    const resolved: Record<PromptExplorerModel, string> = {
+      chat_gpt: "gpt-6-luna",
+      claude: "claude-sonnet-5-6",
+      gemini: "gemini-4-hydrogen",
+      perplexity: "sonar-reasoning-pro",
+    };
+    return resolved[slug];
+  }),
 }));
 
 vi.mock("@/server/lib/dataforseo", () => ({
   createDataforseoClient: () => ({
     aiSearch: { llmResponse },
   }),
+}));
+
+vi.mock("@/server/lib/dataforseo/llm-models", () => ({
+  resolveLatestLlmModelName,
 }));
 
 vi.mock("@/server/lib/r2-cache", () => ({
@@ -118,6 +137,10 @@ function llmPayload(modelName: string): LlmResponseResult {
 }
 
 describe("explorePrompt model name override", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   const billingCustomer = {
     organizationId: "org_123",
     userId: "user_123",
@@ -126,7 +149,7 @@ describe("explorePrompt model name override", () => {
   };
   const models: PromptExplorerModel[] = ["perplexity"];
 
-  it("sends the override and keeps the cache key unchanged unless one is set", async () => {
+  it("includes resolved modelName in the cache key and switches key on override", async () => {
     llmResponse.mockResolvedValue(llmPayload("sonar-reasoning-pro"));
     const input = {
       projectId: "project_1",
@@ -162,13 +185,14 @@ describe("explorePrompt model name override", () => {
     );
     const [first, second, third] = await Promise.all(keys);
     expect(first).toBe(second);
-    expect(first).not.toContain("modelName");
+    expect(first).toContain('"modelName":"sonar-reasoning-pro"');
     expect(third).not.toBe(first);
     expect(third).toContain('"modelName":"sonar"');
     expect(buildCacheKey.mock.calls[0]?.[1]).toEqual({
       organizationId: "org_123",
       projectId: "project_1",
       model: "perplexity",
+      modelName: "sonar-reasoning-pro",
       prompt: "best tools",
       webSearch: true,
       webSearchCountryCode: null,
@@ -235,6 +259,10 @@ describe("explorePrompt cache read", () => {
 });
 
 describe("explorePrompt live DataForSEO models", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   const billingCustomer = {
     organizationId: "org_123",
     userId: "user_123",
@@ -242,7 +270,7 @@ describe("explorePrompt live DataForSEO models", () => {
     projectId: "project_1",
   };
 
-  it("sends the live default model for each platform", async () => {
+  it("sends the dynamically resolved model for each platform", async () => {
     llmResponse.mockResolvedValue(llmPayload("sonar-reasoning-pro"));
 
     await explorePrompt(
@@ -259,19 +287,19 @@ describe("explorePrompt live DataForSEO models", () => {
     expect(llmResponse).toHaveBeenCalledWith(
       expect.objectContaining({
         modelSlug: "chat_gpt",
-        modelName: "gpt-5.4-mini",
+        modelName: "gpt-6-luna",
       }),
     );
     expect(llmResponse).toHaveBeenCalledWith(
       expect.objectContaining({
         modelSlug: "claude",
-        modelName: "claude-sonnet-4-6",
+        modelName: "claude-sonnet-5-6",
       }),
     );
     expect(llmResponse).toHaveBeenCalledWith(
       expect.objectContaining({
         modelSlug: "gemini",
-        modelName: "gemini-3.8-flash",
+        modelName: "gemini-4-hydrogen",
       }),
     );
     expect(llmResponse).toHaveBeenCalledWith(
@@ -282,7 +310,7 @@ describe("explorePrompt live DataForSEO models", () => {
     );
   });
 
-  it("logs a sanitized 40501 diagnostic and keeps the client message generic", async () => {
+  it("logs a sanitized 40501 diagnostic with attempted model name and keeps client message generic", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const secret =
       "40501 Invalid Field: 'model_name'. https://api.dataforseo.com/v3/ai_optimization/chat_gpt/llm_responses/live token=super-secret-token";
@@ -311,12 +339,16 @@ describe("explorePrompt live DataForSEO models", () => {
       expect(result.results[0]).toEqual({
         status: "error",
         model: "chat_gpt",
+        modelName: "gpt-6-luna",
         errorCode: "UPSTREAM_ERROR",
+        upstreamStatusCode: 40501,
+        upstreamErrorCode: "40501",
         message: "This model is temporarily unavailable. Please try again.",
       });
       expect(errorSpy).toHaveBeenCalledWith(
         "ai-search.prompt-response.chat_gpt.error",
         {
+          attemptedModel: "gpt-6-luna",
           code: "INTERNAL_ERROR",
           statusCode: 40501,
           errorCode: "40501",
@@ -331,6 +363,7 @@ describe("explorePrompt live DataForSEO models", () => {
         )
         .join("\n");
       expect(logged).toContain("40501");
+      expect(logged).toContain("gpt-6-luna");
       expect(logged).not.toContain("super-secret-token");
       expect(logged).not.toContain("https://");
       expect(logged).not.toContain("llm_responses");
