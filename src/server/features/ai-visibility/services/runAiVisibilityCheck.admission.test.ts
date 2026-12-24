@@ -121,7 +121,7 @@ describe("runAiVisibilityCheck admission", () => {
     ).rejects.toThrow("D1 unavailable");
     expect(mocks.failPendingRun).toHaveBeenCalledWith(
       "run_1",
-      "D1 unavailable",
+      "AI visibility check failed (INTERNAL_ERROR)",
     );
     expect(mocks.getBrandLookup).not.toHaveBeenCalled();
     expect(mocks.explorePrompt).not.toHaveBeenCalled();

@@ -34,11 +34,24 @@ import { sumMentionsForPlatforms } from "@/shared/ai-visibility-mentions";
 import {
   buildCostNote,
   countPrompts,
-  exploreWithOneRetry,
+  exploreWithPerModel5xxRetry,
+  sanitizeSavedPromptError,
+  sanitizeSavedRunError,
   targetSharePct,
+  type ResolvedLlmModelMap,
   type RunDetail,
 } from "./aiVisibilityRunDetail";
-import type { PromptExplorerResult } from "@/types/schemas/ai-search";
+import {
+  ALL_FOUR_ENGINES_COUNT,
+  firstPromptFailedEngines,
+  recordCatalogPreflightStop,
+  recordFirstPromptStop,
+  resolvePinnedModelsForRun,
+} from "./aiVisibilityRunResilience";
+import type {
+  PromptExplorerModel,
+  PromptExplorerResult,
+} from "@/types/schemas/ai-search";
 
 /**
  * The scheduler builds a fresh budget every tick, so on its own the "weekly"
@@ -93,7 +106,8 @@ export async function executeAiVisibilityRun(input: {
   trigger: AiVisibilityCheckTrigger;
   expectedFingerprint?: string;
   expectedPromptSetVersion?: number;
-}): Promise<"completed" | "reclaimed" | "capped"> {
+  pinnedModels?: ResolvedLlmModelMap;
+}): Promise<"completed" | "failed" | "reclaimed" | "capped"> {
   const config = await AiVisibilityManagementService.getValidatedConfig(
     input.configId,
     input.projectId,
@@ -164,6 +178,23 @@ export async function executeAiVisibilityRun(input: {
 
   try {
     const explorerModels = promptExplorerModelsForPlatforms(platforms);
+    const preflight = await resolvePinnedModelsForRun({
+      configId: input.configId,
+      promptSetVersion: config.promptSetVersion,
+      explorerModels,
+      explicitPinnedModels: input.pinnedModels,
+    });
+    if (!preflight.ok) {
+      return recordCatalogPreflightStop({
+        runId: input.runId,
+        explorerModels,
+        resolvedModels: preflight.resolvedModels,
+        failedModels: preflight.failedModels,
+        skipBrandLookup,
+      });
+    }
+    const resolvedModels = preflight.resolvedModels;
+    const hasResolvedModels = Object.keys(resolvedModels).length > 0;
 
     let promptExplorerCalls = 0;
     let promptRetries = 0;
@@ -201,10 +232,16 @@ export async function executeAiVisibilityRun(input: {
     // Up to 10 prompts, each explorePrompt call isolated in try/catch so one
     // failure cannot abort the run. Models for one prompt run in parallel
     // inside explorePrompt, so a four-engine full sweep does not multiply the
-    // wait. Worst case is still about 20 sequential rounds (a question may be
-    // asked twice), which fits the 60-minute stale threshold
-    // (STALE_AI_VISIBILITY_RUN_MS).
-    for (const trackedPrompt of activePrompts) {
+    // wait. Only failed transient-5xx models are retried once per prompt; on a
+    // 4-engine multi-prompt batch, any remaining error on prompt 1 stops the
+    // batch immediately so prompts 2..N are never billed.
+    for (
+      let promptIndex = 0;
+      promptIndex < activePrompts.length;
+      promptIndex++
+    ) {
+      const trackedPrompt = activePrompts[promptIndex];
+      if (!trackedPrompt) continue;
       if (explorerModels.length === 0) {
         promptResults.push({
           promptId: trackedPrompt.id,
@@ -217,22 +254,28 @@ export async function executeAiVisibilityRun(input: {
 
       promptExplorerCalls += 1;
       try {
-        const ask = () =>
+        const ask = (models: PromptExplorerModel[]) =>
           explorePrompt(
             {
               projectId: input.projectId,
               prompt: trackedPrompt.prompt,
-              models: explorerModels,
+              models,
               highlightBrand: config.brand,
               webSearch: true,
+              ...(hasResolvedModels
+                ? { modelNameOverrides: resolvedModels }
+                : {}),
             },
             input.billingCustomer,
             // A tracker run must measure today's answers, never replay one
             // cached by a run inside the 7-day TTL (NIC-1008).
             { skipCacheRead: true },
           );
-        const { explorer, retried } = await exploreWithOneRetry(ask);
-        if (retried) promptRetries += 1;
+        const { explorer, retriedModels } = await exploreWithPerModel5xxRetry(
+          ask,
+          explorerModels,
+        );
+        if (retriedModels.length > 0) promptRetries += 1;
         await applyNameGrades(
           explorer.results,
           config.brand,
@@ -247,15 +290,40 @@ export async function executeAiVisibilityRun(input: {
           results: explorer.results,
         });
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "Prompt explorer failed";
         promptResults.push({
           promptId: trackedPrompt.id,
           prompt: trackedPrompt.prompt,
           fetchedAt: null,
-          error: message,
+          error: sanitizeSavedPromptError(error),
           results: [],
         });
+      }
+
+      // Canary stop: on a 4-engine multi-question batch, stop after prompt 1
+      // if any of the 4 engines still failed (after its bounded 5xx retry).
+      if (
+        promptIndex === 0 &&
+        activePrompts.length > 1 &&
+        explorerModels.length === ALL_FOUR_ENGINES_COUNT
+      ) {
+        const failedModels = firstPromptFailedEngines(
+          promptResults[0],
+          explorerModels,
+        );
+        if (failedModels.length > 0) {
+          return recordFirstPromptStop({
+            runId: input.runId,
+            explorerModels,
+            resolvedModels,
+            failedModels,
+            promptResults,
+            promptExplorerCalls,
+            promptRetries,
+            jevSpendUsd: input.nameBudget.spentUsd - jevSpentBefore,
+            brandLookup: brandLookupBlock,
+            skipBrandLookup,
+          });
+        }
       }
     }
 
@@ -266,6 +334,7 @@ export async function executeAiVisibilityRun(input: {
       source: "dataforseo_llm_mentions",
       sweep: "full",
       models: explorerModels,
+      ...(hasResolvedModels ? { resolvedModels } : {}),
       promptsAttempted: promptExplorerCalls,
       promptsUndecided,
       jevSpendUsd: input.nameBudget.spentUsd - jevSpentBefore,
@@ -305,10 +374,7 @@ export async function executeAiVisibilityRun(input: {
     });
     return "completed";
   } catch (error) {
-    await failRunIfActive(
-      input.runId,
-      error instanceof Error ? error.message : "AI visibility check failed",
-    );
+    await failRunIfActive(input.runId, sanitizeSavedRunError(error));
     throw error;
   }
 }
@@ -351,9 +417,10 @@ export async function runAiVisibilityCheck(input: {
     });
     return { ok: true, runId: begin.runId, outcome };
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "AI visibility check failed";
-    await AiVisibilityRepository.failPendingRun(begin.runId, message);
+    await AiVisibilityRepository.failPendingRun(
+      begin.runId,
+      sanitizeSavedRunError(error),
+    );
     throw error;
   }
 }

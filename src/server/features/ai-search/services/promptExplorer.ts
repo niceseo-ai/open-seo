@@ -2,6 +2,7 @@ import { waitUntil } from "cloudflare:workers";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import { createDataforseoClient } from "@/server/lib/dataforseo";
 import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
+import { resolveLatestLlmModelName } from "@/server/lib/dataforseo/llm-models";
 import type { LlmResponseResult } from "@/server/lib/dataforseoLlmSchemas";
 import { AppError } from "@/server/lib/errors";
 import {
@@ -65,25 +66,31 @@ export async function explorePrompt(
   const uniqueModels = Array.from(new Set(input.models));
 
   const settled = await Promise.allSettled(
-    uniqueModels.map((model) =>
-      runModel({
-        model,
-        input,
-        highlightBrand,
-        billingCustomer,
-        dataforseo,
-        skipCacheRead: options.skipCacheRead === true,
-      }),
-    ),
+    uniqueModels.map(async (model) => {
+      let attemptedModelName: string | null =
+        input.modelNameOverrides?.[model] ?? null;
+      try {
+        return await runModel({
+          model,
+          input,
+          highlightBrand,
+          billingCustomer,
+          dataforseo,
+          skipCacheRead: options.skipCacheRead === true,
+          onResolvedModelName: (name) => {
+            attemptedModelName = name;
+          },
+        });
+      } catch (reason) {
+        return mapErrorToResult(model, reason, attemptedModelName);
+      }
+    }),
   );
 
-  const results: PromptExplorerModelResult[] = settled.map(
-    (settledResult, index) => {
-      const model = uniqueModels[index];
-      if (settledResult.status === "fulfilled") return settledResult.value;
-      return mapErrorToResult(model, settledResult.reason);
-    },
-  );
+  const results: PromptExplorerModelResult[] = settled.map((settledResult) => {
+    if (settledResult.status === "fulfilled") return settledResult.value;
+    throw settledResult.reason;
+  });
 
   return {
     prompt: input.prompt,
@@ -100,18 +107,21 @@ type RunModelArgs = {
   billingCustomer: BillingCustomerContext;
   dataforseo: DataforseoClient;
   skipCacheRead: boolean;
+  onResolvedModelName?: (modelName: string) => void;
 };
 
 async function runModel(
   args: RunModelArgs,
 ): Promise<PromptExplorerModelResult> {
-  const { override } = resolvedModelName(args);
-  // modelName is part of the key only when an override is used, so existing
-  // sonar-reasoning-pro entries stay byte-identical (do not bump systemPromptV).
+  const modelName = await resolveModelName(args);
+  args.onResolvedModelName?.(modelName);
+  // Part of the cache key so a dynamic catalog upgrade or explicit override
+  // refetches rather than serving cached answers from a previous model.
   const cacheKey = await buildCacheKey(AI_SEARCH_PROMPT_CACHE_NAMESPACE, {
     organizationId: args.billingCustomer.organizationId,
     projectId: args.input.projectId,
     model: args.model,
+    modelName,
     // Collapse only whitespace differences. Casing is deliberately preserved:
     // prompts like "Compare Go vs go" or case-sensitive code snippets must
     // not collide with their lowercase twins.
@@ -120,7 +130,6 @@ async function runModel(
     webSearchCountryCode: args.input.webSearchCountryCode ?? null,
     // Bumped when prompt/payload shape changes — busts stale cache entries.
     systemPromptV: 5,
-    ...(override ? { modelName: override } : {}),
   });
 
   if (!args.skipCacheRead) {
@@ -134,7 +143,7 @@ async function runModel(
     }
   }
 
-  const rawResponse = await fetchModelResponse(args);
+  const rawResponse = await fetchModelResponse(args, modelName);
   const shaped = shapeSuccess(args.model, rawResponse);
 
   waitUntil(
@@ -148,30 +157,19 @@ async function runModel(
   return reapplyHighlightBrand(shaped, args.highlightBrand);
 }
 
-// Each value must be a member of ACCEPTED_LLM_MODEL_NAMES in dataforseo/ai.ts,
-// which mirrors DataForSEO's llm_responses/models catalog (verified 2026-12-18).
-// Defaults are live web-search + reasoning models. systemPromptV stays 5
-// because the default model id is not part of the cache key.
-const MODEL_NAMES: Record<PromptExplorerModel, string> = {
-  chat_gpt: "gpt-5.4-mini",
-  claude: "claude-sonnet-4-6",
-  gemini: "gemini-3.8-flash",
-  perplexity: "sonar-reasoning-pro",
-};
-
-function resolvedModelName(args: RunModelArgs): {
-  modelName: string;
-  override: string | undefined;
-} {
+async function resolveModelName(args: RunModelArgs): Promise<string> {
   const override = args.input.modelNameOverrides?.[args.model];
-  if (override) return { modelName: override, override };
-  return { modelName: MODEL_NAMES[args.model], override: undefined };
+  if (override) return override;
+  return resolveLatestLlmModelName(args.model);
 }
 
-function fetchModelResponse(args: RunModelArgs): Promise<LlmResponseResult> {
+function fetchModelResponse(
+  args: RunModelArgs,
+  modelName: string,
+): Promise<LlmResponseResult> {
   return args.dataforseo.aiSearch.llmResponse({
     modelSlug: args.model,
-    modelName: resolvedModelName(args).modelName,
+    modelName,
     userPrompt: args.input.prompt,
     webSearch: args.input.webSearch,
     webSearchCountryCode: args.input.webSearchCountryCode,
@@ -291,6 +289,13 @@ function normalizePromptForCache(prompt: string): string {
 }
 
 const INVALID_FIELD_HINT_RE = /invalid field|\b40501\b/i;
+const SAFE_MODEL_NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
+
+function sanitizeModelName(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  return SAFE_MODEL_NAME_RE.test(trimmed) ? trimmed : null;
+}
 
 function reasonText(reason: unknown): string {
   if (reason instanceof Error) return reason.message;
@@ -313,13 +318,21 @@ function readStatusCode(reason: object): number | null {
   ) {
     return reason.status_code;
   }
+  if (reason instanceof AppError && reason.details?.providerStatus) {
+    const parsed = Number.parseInt(reason.details.providerStatus, 10);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
   return null;
 }
 
-function sanitizedPromptErrorLog(reason: unknown): {
+function sanitizedPromptErrorLog(
+  reason: unknown,
+  attemptedModelName: string | null,
+): {
+  attemptedModel: string | null;
   code: string | null;
   statusCode: number | null;
-  errorCode: "40501" | null;
+  errorCode: string | null;
 } {
   const explicitStatus =
     typeof reason === "object" && reason !== null
@@ -329,39 +342,46 @@ function sanitizedPromptErrorLog(reason: unknown): {
     (reason instanceof DataforseoChargedTaskError && reason.isInvalidField) ||
     explicitStatus === 40501 ||
     INVALID_FIELD_HINT_RE.test(reasonText(reason));
+  const appCode = reason instanceof AppError ? reason.code : null;
   return {
-    code: reason instanceof AppError ? reason.code : null,
+    attemptedModel: sanitizeModelName(attemptedModelName),
+    code: appCode,
     statusCode: explicitStatus ?? (invalidField ? 40501 : null),
-    errorCode: invalidField ? "40501" : null,
+    errorCode: invalidField ? "40501" : appCode,
   };
 }
 
 function mapErrorToResult(
   model: PromptExplorerModel,
   reason: unknown,
+  attemptedModelName: string | null,
 ): PromptExplorerModelResult {
   if (
     reason instanceof AppError &&
     (reason.code === "INSUFFICIENT_CREDITS" ||
-      reason.code === "AI_SEARCH_BILLING_ISSUE")
+      reason.code === "AI_SEARCH_BILLING_ISSUE" ||
+      reason.code === "DATAFORSEO_AUTH_FAILED" ||
+      reason.code === "AUTH_CONFIG_MISSING")
   ) {
     // These account-level failures apply to every model, so surface one clear
     // error instead of silently degrading to per-model failures.
     throw reason;
   }
 
-  // Server log is codes only. Upstream messages and DataForSEO charged-task
-  // errors can echo request paths, prompts, or tokens; the client still sees
-  // only the generic message below.
-  console.error(
-    `ai-search.prompt-response.${model}.error`,
-    sanitizedPromptErrorLog(reason),
-  );
+  const diag = sanitizedPromptErrorLog(reason, attemptedModelName);
+
+  // Server log is codes and sanitized attempted model name only. Upstream
+  // messages and DataForSEO charged-task errors can echo request paths,
+  // prompts, or tokens; the client still sees only the generic message below.
+  console.error(`ai-search.prompt-response.${model}.error`, diag);
 
   return {
     status: "error" as const,
     model,
+    modelName: diag.attemptedModel,
     errorCode: "UPSTREAM_ERROR",
+    upstreamStatusCode: diag.statusCode,
+    upstreamErrorCode: diag.errorCode,
     message: "This model is temporarily unavailable. Please try again.",
   };
 }

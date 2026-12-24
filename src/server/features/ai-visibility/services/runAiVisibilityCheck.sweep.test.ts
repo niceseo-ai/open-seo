@@ -63,6 +63,18 @@ vi.mock("@/server/features/ai-search/services/brandLookup", () => ({
 vi.mock("@/server/features/ai-search/services/promptExplorer", () => ({
   explorePrompt: mocks.explorePrompt,
 }));
+vi.mock("@/server/lib/dataforseo/llm-models", () => ({
+  resolveLatestLlmModelName: vi.fn(async (slug: string) => {
+    const map: Record<string, string> = {
+      chat_gpt: "gpt-6-luna",
+      claude: "claude-sonnet-5-6",
+      gemini: "gemini-4-hydrogen",
+      perplexity: "sonar-reasoning-pro",
+    };
+    return map[slug] ?? slug;
+  }),
+  isKnownLlmModelName: vi.fn(async () => true),
+}));
 vi.mock("./aiVisibilityReconciler", () => ({
   reclaimStaleRunsForConfig: mocks.reclaimStaleRunsForConfig,
 }));

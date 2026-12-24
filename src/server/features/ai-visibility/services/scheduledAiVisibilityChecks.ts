@@ -238,6 +238,12 @@ export async function runScheduledAiVisibilityChecks(_env: Env) {
           });
           continue;
         }
+        if (result.outcome === "failed") {
+          // Stopped early (e.g. first-prompt canary failure): do not schedule
+          // an automatic 1h/2h retry that would re-spend on a broken engine.
+          runErrors++;
+          continue;
+        }
         if (result.outcome === "reclaimed") {
           // Results were discarded — retry soon instead of losing the interval.
           runErrors++;

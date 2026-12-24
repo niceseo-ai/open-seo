@@ -28,6 +28,10 @@ import {
 import { createDataforseoBillingClassifier } from "@/server/lib/dataforseoBillingClassification";
 import { AppError } from "@/server/lib/errors";
 import { aiOptimizationApi } from "@/server/lib/dataforseo/core";
+import {
+  isKnownLlmModelName,
+  type LlmResponseModelSlug,
+} from "@/server/lib/dataforseo/llm-models";
 import type { LlmPlatform, LlmTarget } from "@/server/lib/dataforseo/shared";
 import {
   assertOk,
@@ -261,46 +265,6 @@ export async function fetchLlmCrossAggregatedMetrics(
 // LLM Responses (per-model)
 // ---------------------------------------------------------------------------
 
-type LlmResponseModelSlug = "chat_gpt" | "claude" | "gemini" | "perplexity";
-
-/**
- * Accepted `model_name` values per slug, mirroring DataForSEO's
- * `/ai_optimization/{model}/llm_responses/models` catalog (verified 2026-12-18).
- * We validate against this before dispatching because DataForSEO BILLS a task
- * that fails with `Invalid Field: 'model_name'` (status 40501) — a stale or
- * mistyped model name would otherwise pay for a guaranteed-rejected call.
- */
-const ACCEPTED_LLM_MODEL_NAMES: Record<
-  LlmResponseModelSlug,
-  ReadonlySet<string>
-> = {
-  chat_gpt: new Set([
-    "gpt-5.4-mini",
-    "gpt-5.4-nano",
-    "gpt-5.4",
-    "gpt-5.5",
-    "gpt-6-sol",
-    "gpt-6.1-sol",
-    "gpt-6.2-sol",
-  ]),
-  claude: new Set([
-    "claude-sonnet-4-6",
-    "claude-sonnet-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-4-5",
-    "claude-haiku-5-5",
-  ]),
-  gemini: new Set([
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.1-pro-preview",
-    "gemini-4-argon",
-    "gemini-4-carbon",
-    "gemini-4-hydrogen",
-  ]),
-  perplexity: new Set(["sonar-reasoning-pro", "sonar-pro", "sonar"]),
-};
-
 type LlmResponsesInput = {
   userPrompt: string;
   modelSlug: LlmResponseModelSlug;
@@ -339,9 +303,15 @@ function buildPerplexityLlmResponseRequest(
 export async function fetchLlmResponse(
   input: LlmResponsesInput,
 ): Promise<DataforseoApiResponse<LlmResponseResult>> {
-  // Fail fast on an unknown model_name: DataForSEO charges for tasks that fail
-  // with `Invalid Field: 'model_name'`, so we must never dispatch one.
-  if (!ACCEPTED_LLM_MODEL_NAMES[input.modelSlug].has(input.modelName)) {
+  const webSearch = input.webSearch ?? true;
+  // Fail fast on an unknown or web-search-incompatible model_name: DataForSEO
+  // charges for tasks that fail with `Invalid Field: 'model_name'`, so we must
+  // never dispatch one. Validated against the live (cached, free) catalog.
+  if (
+    !(await isKnownLlmModelName(input.modelSlug, input.modelName, {
+      requireWebSearch: webSearch,
+    }))
+  ) {
     throw new AppError(
       "VALIDATION_ERROR",
       `Unsupported DataForSEO model_name "${input.modelName}" for ${input.modelSlug}`,
@@ -354,7 +324,7 @@ export async function fetchLlmResponse(
   const fields: LlmResponseRequestFields = {
     user_prompt: input.userPrompt,
     model_name: input.modelName,
-    web_search: input.webSearch ?? true,
+    web_search: webSearch,
     max_output_tokens: clampLimit(input.maxOutputTokens ?? 1024, 256, 4096),
     ...(supportsCountry && input.webSearchCountryCode
       ? { web_search_country_iso_code: input.webSearchCountryCode }

@@ -14,6 +14,26 @@ import {
 } from "@/server/lib/dataforseo/ai";
 import { buildLlmTarget } from "@/server/lib/dataforseo/shared";
 
+function requestHref(url: string | URL | Request): string {
+  return typeof url === "string" || url instanceof URL
+    ? url.toString()
+    : url.url;
+}
+
+function modelsResponse(slug: string, modelName: string): Response {
+  return Response.json({
+    status_code: 20000,
+    tasks: [
+      {
+        status_code: 20000,
+        path: ["v3", "ai_optimization", slug, "llm_responses", "models"],
+        cost: 0,
+        result: [{ model_name: modelName, web_search_supported: true }],
+      },
+    ],
+  });
+}
+
 function parseDataforseoRequestBody(init: RequestInit | undefined): unknown {
   const body = init?.body;
   if (typeof body !== "string") {
@@ -297,10 +317,19 @@ describe("DataForSEO SDK-backed endpoints", () => {
       },
     ]);
   });
+});
+
+describe("fetchLlmResponse validation and serialization", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it("preserves web_search for Perplexity LLM responses", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      Response.json({
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      if (requestHref(url).endsWith("/llm_responses/models")) {
+        return modelsResponse("perplexity", "sonar");
+      }
+      return Response.json({
         status_code: 20000,
         tasks: [
           {
@@ -324,8 +353,8 @@ describe("DataForSEO SDK-backed endpoints", () => {
             ],
           },
         ],
-      }),
-    );
+      });
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     await fetchLlmResponse({
@@ -336,16 +365,11 @@ describe("DataForSEO SDK-backed endpoints", () => {
       webSearchCountryCode: "US",
     });
 
-    expect(
-      fetchMock.mock.calls.map(([url]) =>
-        typeof url === "string" || url instanceof URL
-          ? url.toString()
-          : url.url,
-      ),
-    ).toEqual([
-      "https://api.dataforseo.com/v3/ai_optimization/perplexity/llm_responses/live",
-    ]);
-    expect(parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1])).toEqual([
+    const liveCall = fetchMock.mock.calls.find(([url]) =>
+      requestHref(url).endsWith("/llm_responses/live"),
+    );
+    expect(liveCall).toBeDefined();
+    expect(parseDataforseoRequestBody(liveCall?.[1])).toEqual([
       {
         user_prompt: "What is OpenSEO?",
         model_name: "sonar",
@@ -355,15 +379,11 @@ describe("DataForSEO SDK-backed endpoints", () => {
       },
     ]);
   });
-});
-
-describe("fetchLlmResponse model_name validation", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
 
   it("rejects an unknown model_name before dispatching a paid LLM task", async () => {
-    const fetchMock = vi.fn<typeof fetch>();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(modelsResponse("claude", "claude-sonnet-5-6"));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(
@@ -375,6 +395,9 @@ describe("fetchLlmResponse model_name validation", () => {
       }),
     ).rejects.toThrow(/Unsupported DataForSEO model_name/);
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    const paidCalls = fetchMock.mock.calls.filter(([url]) =>
+      requestHref(url).includes("/llm_responses/live"),
+    );
+    expect(paidCalls).toHaveLength(0);
   });
 });

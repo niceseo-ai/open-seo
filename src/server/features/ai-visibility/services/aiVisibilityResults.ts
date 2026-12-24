@@ -5,6 +5,10 @@ import {
   type PromptResults,
 } from "@/server/features/ai-visibility/services/aiVisibilityPromptResults";
 import {
+  extractCompleteResolvedModelsFromDetail,
+  resolvedModelsMatch,
+} from "@/server/features/ai-visibility/services/aiVisibilityRunDetail";
+import {
   parseCompetitorsJson,
   parsePlatformsJson,
 } from "@/shared/ai-visibility";
@@ -69,6 +73,18 @@ function computeDelta(
   >[number],
 ): AiVisibilityTrendPoint["delta"] {
   if (current.promptSetVersion !== previous.promptSetVersion) {
+    return null;
+  }
+
+  const currentModels = extractCompleteResolvedModelsFromDetail(current.detail);
+  const previousModels = extractCompleteResolvedModelsFromDetail(
+    previous.detail,
+  );
+  if (
+    !currentModels ||
+    !previousModels ||
+    !resolvedModelsMatch(currentModels, previousModels)
+  ) {
     return null;
   }
 
