@@ -20,9 +20,13 @@ import {
   GSC_DEFAULT_ROW_LIMIT,
   GSC_DIMENSIONS,
   GSC_FILTER_OPERATORS,
+  GSC_GENERATIVE_AI_START_DATE,
   GSC_MAX_ROW_LIMIT,
+  GSC_SEARCH_SCOPES,
   GSC_SEARCH_TYPES,
+  validateSearchAnalyticsInput,
   type GscPerformanceInput,
+  type GscSearchScope,
 } from "@/server/features/gsc/searchAnalytics";
 import {
   GscApiError,
@@ -38,10 +42,10 @@ type GscPerfRow = {
   clicks: number;
   impressions: number;
   ctr: number;
-  position: number;
+  position?: number;
 };
 
-const GSC_PERF_COLUMNS: McpTableColumn<GscPerfRow>[] = [
+const GSC_PERF_COLUMNS_NO_POSITION: McpTableColumn<GscPerfRow>[] = [
   { header: "key", value: (row) => row.keys?.join(" / ") ?? "(total)" },
   { header: "clicks", value: (row) => row.clicks },
   { header: "impressions", value: (row) => row.impressions },
@@ -51,6 +55,10 @@ const GSC_PERF_COLUMNS: McpTableColumn<GscPerfRow>[] = [
     format: (value) =>
       typeof value === "number" ? `${(value * 100).toFixed(1)}%` : "—",
   },
+];
+
+const GSC_PERF_COLUMNS: McpTableColumn<GscPerfRow>[] = [
+  ...GSC_PERF_COLUMNS_NO_POSITION,
   {
     header: "position",
     value: (row) => row.position,
@@ -97,11 +105,12 @@ async function missingSelfHostedGoogleClientResponse(
 function invalidRequest(
   meta: ReturnType<typeof buildProjectMeta>,
   message: string,
+  extra?: { scope?: GscSearchScope; availability?: "unavailable" },
 ) {
   return mcpResponse({
     text: message,
     meta,
-    structuredContent: { ok: false, reason: "invalid_request" },
+    structuredContent: { ok: false, reason: "invalid_request", ...extra },
   });
 }
 
@@ -160,6 +169,7 @@ function searchConsoleFailure(
   error: unknown,
   meta: ReturnType<typeof buildProjectMeta>,
   connectUrl: string,
+  extra?: { scope?: GscSearchScope; availability?: "unavailable" },
 ) {
   console.error("mcp.search_console:", error);
   return mcpResponse({
@@ -170,6 +180,7 @@ function searchConsoleFailure(
       reason:
         error instanceof GscNotConnectedError ? "not_connected" : "api_error",
       connectUrl,
+      ...extra,
     },
   });
 }
@@ -212,11 +223,11 @@ const perfInputSchema = {
   projectId: projectIdSchema,
   dimensions: z
     .array(z.enum(GSC_DIMENSIONS))
-    .min(1)
+    .min(0)
     .max(4)
     .optional()
     .describe(
-      "Group rows by these dimensions. Default ['query']. Use ['page'] for top pages, ['query','page'] to map queries to pages / spot cannibalization, ['date'] for a time series.",
+      "Group rows by these dimensions. Default ['query'] for ordinary/overall web queries. Pass [] (or omit with scope 'generativeAi') for exact ungrouped property-level totals. Use ['page'] for top pages, ['query','page'] for query-page mapping (overall only), ['date'] for a time series.",
     ),
   dateRange: z
     .enum(GSC_DATE_RANGES)
@@ -256,7 +267,15 @@ const perfInputSchema = {
   type: z
     .enum(GSC_SEARCH_TYPES)
     .optional()
-    .describe("Search type (default web)."),
+    .describe(
+      "Search type (default web). webMultimodal covers visual/image searches and cannot group or filter by query.",
+    ),
+  scope: z
+    .enum(GSC_SEARCH_SCOPES)
+    .optional()
+    .describe(
+      `Performance scope: 'overall' (default, includes generative AI) or 'generativeAi' (AI Overviews, AI Mode in Search, or Discover AI features only). Supported for type 'web', 'webMultimodal', or 'discover' on dates >= ${GSC_GENERATIVE_AI_START_DATE}. Omits position; rejects query/searchAppearance (and device on discover). Omit dimensions or pass [] for exact property-level totals.`,
+    ),
   dataState: z
     .enum(["all", "final"])
     .optional()
@@ -265,12 +284,77 @@ const perfInputSchema = {
 
 type PerfArgs = z.infer<z.ZodObject<typeof perfInputSchema>>;
 
+function formatPerformanceSuccess(
+  result: Awaited<ReturnType<typeof GscService.getPerformance>>,
+  meta: ReturnType<typeof buildProjectMeta>,
+) {
+  const appliedScope: GscSearchScope = result.request.scope ?? "overall";
+  const isGenerativeAi = appliedScope === "generativeAi";
+  const dimensions = result.request.dimensions ?? [];
+  // rowLimit is clamped to the agent cap in buildSearchAnalyticsRequest, so
+  // result.rows is already <= the cap — every count below reflects what we return.
+  // For generativeAi, omit position completely even if an upstream/mock row carried one.
+  const rows: GscPerfRow[] = isGenerativeAi
+    ? result.rows.map(({ position: _position, ...rest }) => rest)
+    : result.rows;
+  const requestedLimit = result.request.rowLimit ?? GSC_DEFAULT_ROW_LIMIT;
+  const hasMore = dimensions.length > 0 && rows.length >= requestedLimit;
+  const nextStartRow = (result.request.startRow ?? 0) + rows.length;
+  const isEmptyLaterPage =
+    (result.request.startRow ?? 0) > 0 && rows.length === 0;
+  const availability: "available" | "unavailable" =
+    isGenerativeAi && rows.length === 0 && !isEmptyLaterPage
+      ? "unavailable"
+      : "available";
+  const hasFilters = (result.request.dimensionFilterGroups?.length ?? 0) > 0;
+  const dimLabel =
+    dimensions.length > 0
+      ? dimensions.join("+")
+      : hasFilters
+        ? "filtered-total"
+        : "property-total";
+  const scopeText = isGenerativeAi ? " · generativeAi" : "";
+  const columns = isGenerativeAi
+    ? GSC_PERF_COLUMNS_NO_POSITION
+    : GSC_PERF_COLUMNS;
+
+  const header =
+    `${result.siteUrl}${scopeText} · ${dimLabel} · ${result.request.startDate}→${result.request.endDate} · ` +
+    `${rows.length} row${rows.length === 1 ? "" : "s"}${hasMore ? " (more available — paginate with startRow)" : ""}`;
+  const emptyText = isEmptyLaterPage
+    ? `${header}\nNo further rows at this startRow offset.`
+    : isGenerativeAi
+      ? `${header}\nNo generativeAi rows returned by Search Console (unavailable or no reported generative AI metrics for this scope/window — not coerced to 0).`
+      : `${header}\nNo rows for this query/date range.`;
+  const text =
+    rows.length > 0 ? `${header}\n${formatMcpTable(rows, columns)}` : emptyText;
+
+  return mcpResponse({
+    text,
+    meta,
+    structuredContent: {
+      ok: true,
+      siteUrl: result.siteUrl,
+      scope: appliedScope,
+      type: result.request.type ?? "web",
+      availability,
+      startDate: result.request.startDate,
+      endDate: result.request.endDate,
+      dimensions,
+      rowCount: rows.length,
+      rows,
+      hasMore,
+      nextStartRow: hasMore ? nextStartRow : undefined,
+    },
+  });
+}
+
 export const getSearchConsolePerformanceTool = {
   name: "get_search_console_performance",
   config: {
     title: "Get Google Search Console performance",
     description:
-      "Query the connected Search Console property's Search Analytics: clicks, impressions, CTR, and average position by query/page/country/device/date. First-party data — use it for what already ranks, near-ranking queries, and pages with real demand. ctr is a 0-1 fraction; position is a 1-based average; dates are Pacific Time; the last ~3 days may be incomplete. Read-only; uses no credits.",
+      "Query the connected Search Console property's Search Analytics: clicks, impressions, CTR, and average position by query/page/country/device/date (or exact property-level totals when dimensions is []). Optional scope 'generativeAi' queries AI Overviews, AI Mode, and Discover generative AI metrics (type web/webMultimodal/discover, dates >= 2026-05-18, omits position, rejects query/searchAppearance). First-party data — ctr is a 0-1 fraction; position is a 1-based average (omitted for discover, googleNews, and generativeAi); dates are Pacific Time; the last ~3 days may be incomplete. Read-only; uses no credits.",
     inputSchema: perfInputSchema,
     outputSchema: {
       ok: z.boolean(),
@@ -278,6 +362,9 @@ export const getSearchConsolePerformanceTool = {
       connectUrl: z.string().optional(),
       setupDocsUrl: z.string().optional(),
       siteUrl: z.string().optional(),
+      scope: z.enum(GSC_SEARCH_SCOPES).optional(),
+      type: z.enum(GSC_SEARCH_TYPES).optional(),
+      availability: z.enum(["available", "unavailable"]).optional(),
       startDate: z.string().optional(),
       endDate: z.string().optional(),
       dimensions: z.array(z.string()).optional(),
@@ -290,7 +377,7 @@ export const getSearchConsolePerformanceTool = {
               clicks: z.number(),
               impressions: z.number(),
               ctr: z.number(),
-              position: z.number(),
+              position: z.number().optional(),
             })
             .passthrough(),
         )
@@ -318,23 +405,21 @@ export const getSearchConsolePerformanceTool = {
       args.projectId,
       `/p/${args.projectId}/settings/integrations`,
     );
+    const requestedScope: GscSearchScope = args.scope ?? "overall";
+    const aiErrorExtra =
+      requestedScope === "generativeAi"
+        ? {
+            scope: "generativeAi" as const,
+            availability: "unavailable" as const,
+          }
+        : undefined;
 
-    // GSC rejects searchAppearance combined with any other dimension.
-    if (
-      args.dimensions &&
-      args.dimensions.includes("searchAppearance") &&
-      args.dimensions.length > 1
-    ) {
-      return invalidRequest(
-        meta,
-        "searchAppearance must be the only dimension when used.",
-      );
-    }
     // A half-specified explicit range would silently fall back to a default window.
     if (Boolean(args.startDate) !== Boolean(args.endDate)) {
       return invalidRequest(
         meta,
         "Provide both startDate and endDate, or neither (use dateRange instead).",
+        aiErrorExtra,
       );
     }
     if (
@@ -347,6 +432,7 @@ export const getSearchConsolePerformanceTool = {
       return invalidRequest(
         meta,
         "startDate and endDate must be real YYYY-MM-DD dates, with startDate on or before endDate.",
+        aiErrorExtra,
       );
     }
     if (
@@ -356,46 +442,43 @@ export const getSearchConsolePerformanceTool = {
       return invalidRequest(
         meta,
         `startRow must be an integer from 0 to ${GSC_MAX_START_ROW}.`,
+        aiErrorExtra,
       );
+    }
+    const validationError = validateSearchAnalyticsInput(args);
+    if (validationError) {
+      return invalidRequest(meta, validationError, aiErrorExtra);
     }
 
     try {
       const result = await GscService.getPerformance(
         args satisfies GscPerformanceInput,
       );
-      const dimensions = result.request.dimensions ?? ["query"];
-      // rowLimit is clamped to the agent cap in buildSearchAnalyticsRequest, so
-      // result.rows is already <= the cap — every count below reflects what we return.
-      const rows = result.rows;
-      const requestedLimit = result.request.rowLimit ?? GSC_DEFAULT_ROW_LIMIT;
-      const hasMore = rows.length >= requestedLimit;
-      const nextStartRow = (result.request.startRow ?? 0) + rows.length;
-
-      const header =
-        `${result.siteUrl} · ${dimensions.join("+")} · ${result.request.startDate}→${result.request.endDate} · ` +
-        `${rows.length} row${rows.length === 1 ? "" : "s"}${hasMore ? " (more available — paginate with startRow)" : ""}`;
-      const text =
-        rows.length > 0
-          ? `${header}\n${formatMcpTable(rows, GSC_PERF_COLUMNS)}`
-          : `${header}\nNo rows for this query/date range.`;
-
-      return mcpResponse({
-        text,
-        meta,
-        structuredContent: {
-          ok: true,
-          siteUrl: result.siteUrl,
-          startDate: result.request.startDate,
-          endDate: result.request.endDate,
-          dimensions,
-          rowCount: rows.length,
-          rows,
-          hasMore,
-          nextStartRow: hasMore ? nextStartRow : undefined,
-        },
-      });
+      if (
+        requestedScope === "generativeAi" &&
+        result.request.scope !== "generativeAi"
+      ) {
+        return searchConsoleFailure(
+          new Error("Requested generativeAi scope was not applied."),
+          meta,
+          connectUrl,
+          aiErrorExtra,
+        );
+      }
+      return formatPerformanceSuccess(result, meta);
     } catch (error) {
-      return searchConsoleFailure(error, meta, connectUrl);
+      if (
+        requestedScope === "generativeAi" &&
+        error instanceof GscApiError &&
+        error.status === 400
+      ) {
+        return invalidRequest(
+          meta,
+          `Google rejected this generativeAi request. Generative AI performance supports type 'web', 'webMultimodal', or 'discover' on dates >= ${GSC_GENERATIVE_AI_START_DATE}, using property-level totals or page/country/device (Search only)/date without query, searchAppearance, or position.`,
+          aiErrorExtra,
+        );
+      }
+      return searchConsoleFailure(error, meta, connectUrl, aiErrorExtra);
     }
   }),
 };

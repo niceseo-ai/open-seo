@@ -204,7 +204,8 @@ function classifyGscError(error: unknown): {
     return { status: "token_expired", error: message };
   }
   if (error instanceof GscApiError) {
-    if (error.status === 401) return { status: "token_expired", error: message };
+    if (error.status === 401)
+      return { status: "token_expired", error: message };
     if (error.status === 403) {
       return { status: "permission_denied", error: message };
     }
@@ -241,7 +242,7 @@ export async function loadGscTotals(
       if (Number.isFinite(row.clicks)) clicks += row.clicks;
       if (Number.isFinite(row.impressions)) {
         impressions += row.impressions;
-        if (Number.isFinite(row.position)) {
+        if (typeof row.position === "number" && Number.isFinite(row.position)) {
           positionSum += row.position * row.impressions;
           positionWeight += row.impressions;
         }
@@ -288,7 +289,10 @@ async function loadGscTopQueries(
         query: row.keys?.[0] ?? "",
         clicks: Number.isFinite(row.clicks) ? row.clicks : 0,
         impressions: Number.isFinite(row.impressions) ? row.impressions : 0,
-        position: Number.isFinite(row.position) ? row.position : null,
+        position:
+          typeof row.position === "number" && Number.isFinite(row.position)
+            ? row.position
+            : null,
       }))
       .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)
       .slice(0, 25);
