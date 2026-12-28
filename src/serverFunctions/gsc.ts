@@ -80,6 +80,7 @@ export const listGscSites = createServerFn({ method: "POST" })
           return {
             siteUrl: site.siteUrl,
             permissionLevel: site.permissionLevel,
+            platformProperty: site.platformProperty,
             selectable: site.permissionLevel !== "siteUnverifiedUser",
             isSelected,
           };

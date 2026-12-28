@@ -24,6 +24,32 @@ describe("gscClient", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps only supported platform metadata", async () => {
+    const site = {
+      siteUrl: "sc-creator-profile:youtube.com/example",
+      permissionLevel: "siteOwner",
+      platformProperty: { platform: "youtube", handle: "example" },
+    };
+    mocks.fetch.mockResolvedValue(
+      jsonResponse({
+        siteEntry: [
+          {
+            ...site,
+            extra: 1,
+            platformProperty: { ...site.platformProperty, extra: 2 },
+          },
+        ],
+      }),
+    );
+    const { createGscClient } = await import("./gscClient");
+    expect(
+      await createGscClient({
+        userId: "u1",
+        gscAccountId: "sub-a",
+      }).listSites(),
+    ).toEqual([site]);
+  });
+
   it("lists sites with a bearer token", async () => {
     mocks.fetch.mockResolvedValue(
       jsonResponse({
@@ -105,6 +131,56 @@ describe("gscClient", () => {
     expect(mocks.fetch.mock.calls[1][0]).toBe(
       "https://www.googleapis.com/webmasters/v3/sites/https%3A%2F%2Fexample.com%2F/searchAnalytics/query",
     );
+  });
+
+  it("sends scope 'generativeAi' verbatim, preserves rows without position, and never caches across properties", async () => {
+    mocks.fetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          rows: [{ clicks: 12, impressions: 450, ctr: 12 / 450 }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          rows: [{ clicks: 0, impressions: 12, ctr: 0 }],
+        }),
+      );
+    const { createGscClient } = await import("./gscClient");
+    const client = createGscClient({ userId: "u1" });
+
+    const body = {
+      startDate: "2026-11-27",
+      endDate: "2026-12-24",
+      type: "web",
+      scope: "generativeAi" as const,
+      dataState: "final",
+    };
+
+    const first = await client.querySearchAnalytics(
+      "sc-domain:example.com",
+      body,
+    );
+    const second = await client.querySearchAnalytics(
+      "sc-domain:other-site.example",
+      body,
+    );
+
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+    expect(mocks.fetch.mock.calls[0][0]).toBe(
+      "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Aexample.com/searchAnalytics/query",
+    );
+    expect(mocks.fetch.mock.calls[1][0]).toBe(
+      "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Aother-site.example/searchAnalytics/query",
+    );
+    const sentBody = mocks.fetch.mock.calls[0][1]?.body;
+    expect(typeof sentBody).toBe("string");
+    expect(
+      typeof sentBody === "string" ? (JSON.parse(sentBody) as unknown) : null,
+    ).toEqual(body);
+    expect(first).toEqual([{ clicks: 12, impressions: 450, ctr: 12 / 450 }]);
+    expect(first[0]).not.toHaveProperty("position");
+    expect(second).toEqual([{ clicks: 0, impressions: 12, ctr: 0 }]);
+    expect(second[0]).not.toHaveProperty("position");
   });
 
   it("posts to the URL Inspection endpoint and returns the result", async () => {

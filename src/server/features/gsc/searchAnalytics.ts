@@ -1,4 +1,12 @@
+import { AppError } from "@/server/lib/errors";
 import type { GscSearchAnalyticsRequest } from "@/server/lib/gscClient";
+import {
+  GSC_GENERATIVE_AI_START_DATE,
+  GSC_SEARCH_SCOPES,
+  type GscSearchScope,
+} from "@/shared/gsc";
+
+export { GSC_GENERATIVE_AI_START_DATE, GSC_SEARCH_SCOPES, type GscSearchScope };
 
 // Shared option sets — also drive the MCP tool Zod schemas so the two stay in sync.
 export const GSC_DIMENSIONS = [
@@ -17,12 +25,19 @@ export const GSC_FILTER_OPERATORS = [
 ] as const;
 export const GSC_SEARCH_TYPES = [
   "web",
+  "webMultimodal",
   "image",
   "video",
   "news",
   "googleNews",
   "discover",
 ] as const;
+/** Search types that support `scope: "generativeAi"` in Search Analytics. */
+const GSC_GENERATIVE_AI_TYPES = ["web", "webMultimodal", "discover"] as const;
+const GSC_GENERATIVE_AI_UNSUPPORTED_DIMENSIONS = new Set<string>([
+  "query",
+  "searchAppearance",
+]);
 export const GSC_DATE_RANGES = [
   "last_7_days",
   "last_28_days",
@@ -61,6 +76,7 @@ export type GscPerformanceInput = {
   rowLimit?: number;
   startRow?: number;
   type?: GscSearchType;
+  scope?: GscSearchScope;
   dataState?: "all" | "final";
 };
 
@@ -134,6 +150,89 @@ export function resolveDateRange(
   };
 }
 
+/** Validate Search Analytics input rules before dispatching to Google. */
+export function validateSearchAnalyticsInput(
+  input: Pick<
+    GscPerformanceInput,
+    | "dimensions"
+    | "filters"
+    | "type"
+    | "scope"
+    | "dateRange"
+    | "startDate"
+    | "endDate"
+  >,
+  today: Date = new Date(),
+): string | null {
+  if (
+    input.dimensions &&
+    new Set(input.dimensions).size !== input.dimensions.length
+  ) {
+    return "Duplicate dimensions are not allowed in Search Analytics queries.";
+  }
+  // GSC rejects searchAppearance combined with any other dimension.
+  if (
+    input.dimensions &&
+    input.dimensions.includes("searchAppearance") &&
+    input.dimensions.length > 1
+  ) {
+    return "searchAppearance must be the only dimension when used.";
+  }
+  // A half-specified explicit range would silently fall back to a default window.
+  if (Boolean(input.startDate) !== Boolean(input.endDate)) {
+    return "Provide both startDate and endDate, or neither (use dateRange instead).";
+  }
+
+  const type = input.type ?? "web";
+  if (
+    type === "webMultimodal" &&
+    (input.dimensions?.includes("query") ||
+      input.filters?.some((filter) => filter.dimension === "query"))
+  ) {
+    return "type 'webMultimodal' does not support the query dimension or filter.";
+  }
+
+  if (input.scope === "generativeAi") {
+    if (!GSC_GENERATIVE_AI_TYPES.some((allowed) => allowed === type)) {
+      return "scope 'generativeAi' is only supported when type is 'web', 'webMultimodal', or 'discover'.";
+    }
+    if (
+      input.dimensions?.some((dimension) =>
+        GSC_GENERATIVE_AI_UNSUPPORTED_DIMENSIONS.has(dimension),
+      ) ||
+      input.filters?.some((filter) =>
+        GSC_GENERATIVE_AI_UNSUPPORTED_DIMENSIONS.has(filter.dimension),
+      )
+    ) {
+      return "scope 'generativeAi' does not support query or searchAppearance dimensions or filters. Use property-level totals (dimensions omitted or []) or group/filter by page, country, device (Search only), or date.";
+    }
+    if (
+      type === "discover" &&
+      (input.dimensions?.includes("device") ||
+        input.filters?.some((filter) => filter.dimension === "device"))
+    ) {
+      return "Discover does not support the device dimension or filter.";
+    }
+    if (
+      (input.startDate !== undefined &&
+        input.startDate < GSC_GENERATIVE_AI_START_DATE) ||
+      (input.endDate !== undefined &&
+        input.endDate < GSC_GENERATIVE_AI_START_DATE)
+    ) {
+      return `scope 'generativeAi' data starts on ${GSC_GENERATIVE_AI_START_DATE}. Choose a date range on or after ${GSC_GENERATIVE_AI_START_DATE}.`;
+    }
+    const resolved = resolveDateRange(input, today);
+    if (
+      resolved.startDate < GSC_GENERATIVE_AI_START_DATE ||
+      resolved.endDate < GSC_GENERATIVE_AI_START_DATE
+    ) {
+      return `scope 'generativeAi' data starts on ${GSC_GENERATIVE_AI_START_DATE}. Choose a date range on or after ${GSC_GENERATIVE_AI_START_DATE}.`;
+    }
+  }
+
+  return null;
+}
+
 /** Build the GSC `searchAnalytics.query` body from validated tool input.
  *  Critically, flat `filters` are wrapped into `dimensionFilterGroups` — GSC
  *  silently ignores a top-level `filters` field. */
@@ -141,20 +240,38 @@ export function buildSearchAnalyticsRequest(
   input: GscPerformanceInput,
   today: Date = new Date(),
 ): GscSearchAnalyticsRequest {
+  const validationError = validateSearchAnalyticsInput(input, today);
+  if (validationError) {
+    throw new AppError("VALIDATION_ERROR", validationError);
+  }
+
   const { startDate, endDate } = resolveDateRange(input, today);
+  const type = input.type ?? "web";
+  const isGenerativeAi = input.scope === "generativeAi";
+
+  // Keep omitted-scope ordinary requests identical to prior behavior (default
+  // `dimensions: ["query"]`). For `scope: "generativeAi"` (and explicit
+  // `dimensions: []` or `webMultimodal` without dimensions), omit `dimensions`
+  // so Google returns exact ungrouped property-level totals rather than summed
+  // page rows.
+  let dimensions: string[] | undefined;
+  if (input.dimensions !== undefined) {
+    dimensions = input.dimensions.length > 0 ? input.dimensions : undefined;
+  } else if (!isGenerativeAi && type !== "webMultimodal") {
+    dimensions = ["query"];
+  }
+
   const request: GscSearchAnalyticsRequest = {
     startDate,
     endDate,
-    dimensions:
-      input.dimensions && input.dimensions.length > 0
-        ? input.dimensions
-        : ["query"],
+    ...(dimensions ? { dimensions } : {}),
     rowLimit: clamp(
       input.rowLimit ?? GSC_DEFAULT_ROW_LIMIT,
       1,
       GSC_MAX_ROW_LIMIT,
     ),
-    type: input.type ?? "web",
+    type,
+    ...(isGenerativeAi ? { scope: "generativeAi" as const } : {}),
     dataState: input.dataState ?? "all",
   };
   if (input.startRow && input.startRow > 0) {

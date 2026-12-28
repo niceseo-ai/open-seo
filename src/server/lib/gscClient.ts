@@ -1,5 +1,5 @@
 import { getAuth } from "@/lib/auth";
-import { GSC_OAUTH_PROVIDER_ID } from "@/shared/gsc";
+import { GSC_OAUTH_PROVIDER_ID, type GscSearchScope } from "@/shared/gsc";
 import { GscApiError, GscTokenError } from "./gscErrors";
 
 export { GscApiError, GscTokenError } from "./gscErrors";
@@ -15,6 +15,7 @@ const MAX_ERROR_BODY_BYTES = 8_000;
 export type GscSite = {
   siteUrl: string;
   permissionLevel: string;
+  platformProperty?: { platform?: string; handle?: string };
 };
 
 export type GscSearchAnalyticsRow = {
@@ -22,7 +23,8 @@ export type GscSearchAnalyticsRow = {
   clicks: number;
   impressions: number;
   ctr: number;
-  position: number;
+  /** Omitted by Google for `discover`, `googleNews`, and `scope: "generativeAi"`. */
+  position?: number;
 };
 
 export type GscDimensionFilter = {
@@ -42,6 +44,7 @@ export type GscSearchAnalyticsRequest = {
   rowLimit?: number;
   startRow?: number;
   type?: string;
+  scope?: GscSearchScope;
   dataState?: string;
   aggregationType?: string;
 };
@@ -214,7 +217,24 @@ export function createGscClient(opts: {
       const data = await request<{ siteEntry?: GscSite[] }>(
         `${GSC_API_BASE}/sites`,
       );
-      return data.siteEntry ?? [];
+      return (data.siteEntry ?? []).map(
+        ({ siteUrl, permissionLevel, platformProperty }) => ({
+          siteUrl,
+          permissionLevel,
+          ...(platformProperty && {
+            platformProperty: {
+              platform:
+                typeof platformProperty.platform === "string"
+                  ? platformProperty.platform
+                  : undefined,
+              handle:
+                typeof platformProperty.handle === "string"
+                  ? platformProperty.handle
+                  : undefined,
+            },
+          }),
+        }),
+      );
     },
 
     /** Webmasters API `searchAnalytics.query`. siteUrl is used verbatim. */
