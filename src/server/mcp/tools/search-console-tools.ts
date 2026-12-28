@@ -475,16 +475,17 @@ export const getSearchConsolePerformanceTool = {
         const ok = ["siteOwner", "siteFullUser", "siteRestrictedUser"].includes(
           permissionLevel,
         );
+        const discovery = {
+          ok,
+          siteUrl,
+          permissionLevel,
+          platformProperty,
+          ...(!ok && { reason: "unverified_permission" }),
+        };
         return mcpResponse({
-          text: JSON.stringify({ siteUrl, permissionLevel, platformProperty }),
+          text: JSON.stringify(discovery),
           meta,
-          structuredContent: {
-            ok,
-            siteUrl,
-            permissionLevel,
-            platformProperty,
-            ...(!ok && { reason: "unverified_permission" }),
-          },
+          structuredContent: discovery,
         });
       }
       const result = await GscService.getPerformance(

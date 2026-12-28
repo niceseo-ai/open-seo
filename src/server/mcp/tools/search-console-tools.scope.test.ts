@@ -396,9 +396,8 @@ describe("get_search_console_performance validation, totals, and ordinary parity
         },
       ],
     });
-    expect(textOf(result)).toContain(
-      "key | clicks | impressions | CTR | position",
-    );
+    const header = "key | clicks | impressions | CTR | position";
+    expect(textOf(result)).toContain(header);
     expect(textOf(result)).not.toContain("generativeAi");
   });
 });
@@ -415,6 +414,9 @@ it.each([
   };
   mocks.GscService.discoverConnectedSite.mockResolvedValueOnce(site);
   const response = await callPerf({ discoveryOnly: true });
-  expect(response.structuredContent).toMatchObject({ ok, ...site });
+  const reason = ok ? {} : { reason: "unverified_permission" };
+  const expected = { ok, ...site, ...reason };
+  expect(response.structuredContent).toMatchObject(expected);
+  expect(JSON.parse(textOf(response))).toEqual(expected);
   expect(mocks.GscService.getPerformance).not.toHaveBeenCalled();
 });
