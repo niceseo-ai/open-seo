@@ -11,7 +11,11 @@ const mocks = vi.hoisted(() => ({
   getProjectForOrganization: vi.fn(),
   isHostedServerAuthMode: vi.fn(),
   hasSelfHostedGoogleOAuthConfig: vi.fn(),
-  GscService: { getPerformance: vi.fn(), inspectUrls: vi.fn() },
+  GscService: {
+    discoverConnectedSite: vi.fn(),
+    getPerformance: vi.fn(),
+    inspectUrls: vi.fn(),
+  },
 }));
 
 vi.mock("cloudflare:workers", () => ({ env: {} }));
@@ -398,3 +402,22 @@ describe("get_search_console_performance validation, totals, and ordinary parity
     expect(textOf(result)).not.toContain("generativeAi");
   });
 });
+
+it.each([
+  ["siteFullUser", true],
+  ["siteUnverifiedUser", false],
+  ["unknown", false],
+] as const)(
+  "limits discovery to sites.list for %s",
+  async (permissionLevel, ok) => {
+    const site = {
+      siteUrl: "sc-creator-profile:youtube.com/example",
+      permissionLevel,
+      platformProperty: { platform: "youtube", handle: "example" },
+    };
+    mocks.GscService.discoverConnectedSite.mockResolvedValueOnce(site);
+    const response = await callPerf({ discoveryOnly: true });
+    expect(response.structuredContent).toMatchObject({ ok, ...site });
+    expect(mocks.GscService.getPerformance).not.toHaveBeenCalled();
+  },
+);

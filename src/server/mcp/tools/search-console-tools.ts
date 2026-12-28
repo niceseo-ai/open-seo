@@ -220,6 +220,12 @@ const filterSchema = z.object({
 });
 
 const perfInputSchema = {
+  discoveryOnly: z
+    .boolean()
+    .optional()
+    .describe(
+      "List only the exact connected property from the saved Google grant, without a performance query.",
+    ),
   projectId: projectIdSchema,
   dimensions: z
     .array(z.enum(GSC_DIMENSIONS))
@@ -361,6 +367,13 @@ export const getSearchConsolePerformanceTool = {
       reason: z.string().optional(),
       connectUrl: z.string().optional(),
       setupDocsUrl: z.string().optional(),
+      permissionLevel: z.string().optional(),
+      platformProperty: z
+        .object({
+          platform: z.string().optional(),
+          handle: z.string().optional(),
+        })
+        .optional(),
       siteUrl: z.string().optional(),
       scope: z.enum(GSC_SEARCH_SCOPES).optional(),
       type: z.enum(GSC_SEARCH_TYPES).optional(),
@@ -451,6 +464,29 @@ export const getSearchConsolePerformanceTool = {
     }
 
     try {
+      if (args.discoveryOnly) {
+        const site = await GscService.discoverConnectedSite(args.projectId);
+        if (!site)
+          return invalidRequest(
+            meta,
+            "Connected property has no unique match in sites.list.",
+          );
+        const { siteUrl, permissionLevel, platformProperty } = site;
+        const ok = ["siteOwner", "siteFullUser", "siteRestrictedUser"].includes(
+          permissionLevel,
+        );
+        return mcpResponse({
+          text: JSON.stringify({ siteUrl, permissionLevel, platformProperty }),
+          meta,
+          structuredContent: {
+            ok,
+            siteUrl,
+            permissionLevel,
+            platformProperty,
+            ...(!ok && { reason: "unverified_permission" }),
+          },
+        });
+      }
       const result = await GscService.getPerformance(
         args satisfies GscPerformanceInput,
       );

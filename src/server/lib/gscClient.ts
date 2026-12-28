@@ -15,6 +15,7 @@ const MAX_ERROR_BODY_BYTES = 8_000;
 export type GscSite = {
   siteUrl: string;
   permissionLevel: string;
+  platformProperty?: { platform?: string; handle?: string };
 };
 
 export type GscSearchAnalyticsRow = {
@@ -216,7 +217,24 @@ export function createGscClient(opts: {
       const data = await request<{ siteEntry?: GscSite[] }>(
         `${GSC_API_BASE}/sites`,
       );
-      return data.siteEntry ?? [];
+      return (data.siteEntry ?? []).map(
+        ({ siteUrl, permissionLevel, platformProperty }) => ({
+          siteUrl,
+          permissionLevel,
+          ...(platformProperty && {
+            platformProperty: {
+              platform:
+                typeof platformProperty.platform === "string"
+                  ? platformProperty.platform
+                  : undefined,
+              handle:
+                typeof platformProperty.handle === "string"
+                  ? platformProperty.handle
+                  : undefined,
+            },
+          }),
+        }),
+      );
     },
 
     /** Webmasters API `searchAnalytics.query`. siteUrl is used verbatim. */

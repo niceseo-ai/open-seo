@@ -223,6 +223,26 @@ async function disconnect(input: {
 }
 
 /** Pass-through of GSC `searchAnalytics.query` for a project's connected property. */
+async function discoverConnectedSite(
+  projectId: string,
+): Promise<GscSite | null> {
+  const connection = await GscConnectionRepository.getByProjectId(projectId);
+  if (
+    !connection?.gscAccountId ||
+    !connection.connectedByUserId ||
+    !connection.siteUrl
+  )
+    throw new GscNotConnectedError(projectId);
+  const client = createGscClient({
+    userId: connection.connectedByUserId,
+    gscAccountId: connection.gscAccountId,
+  });
+  const matches = (await client.listSites()).filter(
+    (site) => site.siteUrl === connection.siteUrl,
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
 async function getPerformance(
   input: GscPerformanceInput,
 ): Promise<GscPerformanceResult> {
@@ -308,6 +328,7 @@ export const GscService = {
   listSitesForUserWithGrantStatus,
   setSite,
   disconnect,
+  discoverConnectedSite,
   getPerformance,
   inspectUrls,
 };
