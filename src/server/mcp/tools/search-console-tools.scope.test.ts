@@ -11,7 +11,11 @@ const mocks = vi.hoisted(() => ({
   getProjectForOrganization: vi.fn(),
   isHostedServerAuthMode: vi.fn(),
   hasSelfHostedGoogleOAuthConfig: vi.fn(),
-  GscService: { getPerformance: vi.fn(), inspectUrls: vi.fn() },
+  GscService: {
+    discoverConnectedSite: vi.fn(),
+    getPerformance: vi.fn(),
+    inspectUrls: vi.fn(),
+  },
 }));
 
 vi.mock("cloudflare:workers", () => ({ env: {} }));
@@ -392,9 +396,27 @@ describe("get_search_console_performance validation, totals, and ordinary parity
         },
       ],
     });
-    expect(textOf(result)).toContain(
-      "key | clicks | impressions | CTR | position",
-    );
+    const header = "key | clicks | impressions | CTR | position";
+    expect(textOf(result)).toContain(header);
     expect(textOf(result)).not.toContain("generativeAi");
   });
+});
+
+it.each([
+  ["siteFullUser", true],
+  ["siteUnverifiedUser", false],
+  ["unknown", false],
+] as const)("discovery %s", async (permissionLevel, ok) => {
+  const site = {
+    siteUrl: "sc-creator-profile:youtube.com/example",
+    permissionLevel,
+    platformProperty: { platform: "youtube", handle: "example" },
+  };
+  mocks.GscService.discoverConnectedSite.mockResolvedValueOnce(site);
+  const response = await callPerf({ discoveryOnly: true });
+  const reason = ok ? {} : { reason: "unverified_permission" };
+  const expected = { ok, ...site, ...reason };
+  expect(response.structuredContent).toMatchObject(expected);
+  expect(JSON.parse(textOf(response))).toEqual(expected);
+  expect(mocks.GscService.getPerformance).not.toHaveBeenCalled();
 });

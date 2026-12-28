@@ -24,6 +24,32 @@ describe("gscClient", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps only supported platform metadata", async () => {
+    const site = {
+      siteUrl: "sc-creator-profile:youtube.com/example",
+      permissionLevel: "siteOwner",
+      platformProperty: { platform: "youtube", handle: "example" },
+    };
+    mocks.fetch.mockResolvedValue(
+      jsonResponse({
+        siteEntry: [
+          {
+            ...site,
+            extra: 1,
+            platformProperty: { ...site.platformProperty, extra: 2 },
+          },
+        ],
+      }),
+    );
+    const { createGscClient } = await import("./gscClient");
+    expect(
+      await createGscClient({
+        userId: "u1",
+        gscAccountId: "sub-a",
+      }).listSites(),
+    ).toEqual([site]);
+  });
+
   it("lists sites with a bearer token", async () => {
     mocks.fetch.mockResolvedValue(
       jsonResponse({

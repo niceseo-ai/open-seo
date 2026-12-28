@@ -430,3 +430,37 @@ describe("GscService.disconnect", () => {
     expect(mocks.dbDelete).not.toHaveBeenCalled();
   });
 });
+
+describe("discoverConnectedSite", () => {
+  const site = {
+    siteUrl: "sc-domain:example.org",
+    permissionLevel: "siteOwner",
+  };
+  const other = { ...site, siteUrl: "https://example.org/" };
+  it.each([
+    [[other], null],
+    [[site, site], null],
+    [[other, site], site],
+  ] as const)("requires one exact match in %j", async (sites, expected) => {
+    mocks.getByProjectId.mockResolvedValueOnce({
+      ...site,
+      connectedByUserId: "u1",
+      gscAccountId: "sub-a",
+    });
+    mocks.listSites.mockResolvedValueOnce([...sites]);
+    expect(await GscService.discoverConnectedSite("p1")).toEqual(expected);
+    expect(mocks.listSites).toHaveBeenLastCalledWith({
+      userId: "u1",
+      gscAccountId: "sub-a",
+    });
+  });
+  it("does not select a fallback grant", async () => {
+    mocks.listSites.mockClear();
+    mocks.getByProjectId.mockResolvedValueOnce({
+      ...site,
+      connectedByUserId: "u1",
+    });
+    await expect(GscService.discoverConnectedSite("p1")).rejects.toThrow();
+    expect(mocks.listSites).not.toHaveBeenCalled();
+  });
+});
