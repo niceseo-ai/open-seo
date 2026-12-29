@@ -33,8 +33,12 @@ import {
 import { sumMentionsForPlatforms } from "@/shared/ai-visibility-mentions";
 import {
   buildCostNote,
+  checkGuardedRunFailure,
   countPrompts,
   exploreWithOneRetry,
+  formatRunErrorMessage,
+  isGuardedTwaSet43ManualRun,
+  isIncompletePrompt,
   targetSharePct,
   type RunDetail,
 } from "./aiVisibilityRunDetail";
@@ -64,7 +68,7 @@ async function applyNameGrades(
   brand: string,
   website: string,
   budget: NameBudget,
-  ledger: JevLedger,
+  ledger: JevLedger | null,
 ): Promise<void> {
   for (const row of results) {
     // Older fixtures omit `text`. Leave their stored flag alone.
@@ -73,9 +77,9 @@ async function applyNameGrades(
       brand,
       website,
       text: row.text,
-      askJev: askJevNamed,
+      askJev: ledger ? askJevNamed : undefined,
       budget,
-      ledger,
+      ledger: ledger ?? undefined,
     });
     row.brandMentioned = grade.named;
     row.nameProbability = grade.p;
@@ -93,7 +97,7 @@ export async function executeAiVisibilityRun(input: {
   trigger: AiVisibilityCheckTrigger;
   expectedFingerprint?: string;
   expectedPromptSetVersion?: number;
-}): Promise<"completed" | "reclaimed" | "capped"> {
+}): Promise<"completed" | "failed" | "reclaimed" | "capped"> {
   const config = await AiVisibilityManagementService.getValidatedConfig(
     input.configId,
     input.projectId,
@@ -137,6 +141,13 @@ export async function executeAiVisibilityRun(input: {
       );
   }
 
+  const explorerModels = promptExplorerModelsForPlatforms(platforms);
+  const guardedTwaSet43 = isGuardedTwaSet43ManualRun(
+    config,
+    input.trigger,
+    activePrompts.length,
+    explorerModels,
+  );
   // Atomic admission before any paid call: the pending -> running CAS also
   // checks the estate and per-config daily caps, for every trigger. A run the
   // reconciler reclaimed stays reclaimed; a capped run is failed unspent. An
@@ -145,6 +156,14 @@ export async function executeAiVisibilityRun(input: {
     runId: input.runId,
     configId: input.configId,
     startedAt: new Date().toISOString(),
+  }).catch(async (error: unknown) => {
+    if (guardedTwaSet43) {
+      await AiVisibilityRepository.failPendingRun(
+        input.runId,
+        formatRunErrorMessage(error, true, "AI visibility check failed"),
+      );
+    }
+    throw error;
   });
   if (!admitted) {
     if (
@@ -163,8 +182,6 @@ export async function executeAiVisibilityRun(input: {
   }
 
   try {
-    const explorerModels = promptExplorerModelsForPlatforms(platforms);
-
     let promptExplorerCalls = 0;
     let promptRetries = 0;
     // The budget can be shared by every config in a scheduled tick; this run
@@ -204,7 +221,36 @@ export async function executeAiVisibilityRun(input: {
     // wait. Worst case is still about 20 sequential rounds (a question may be
     // asked twice), which fits the 60-minute stale threshold
     // (STALE_AI_VISIBILITY_RUN_MS).
-    for (const trackedPrompt of activePrompts) {
+    const guardedFail = async (
+      phase: "q1_stop" | "incomplete_run",
+    ): Promise<"failed" | "reclaimed" | null> => {
+      const update = checkGuardedRunFailure({
+        phase,
+        totalPrompts: activePrompts.length,
+        explorerModels,
+        promptExplorerCalls,
+        promptRetries,
+        jevSpendUsd: input.nameBudget.spentUsd - jevSpentBefore,
+        brandLookupBlock,
+        skipBrandLookup,
+        promptResults,
+      });
+      if (!update) return null;
+      return (await AiVisibilityRepository.updateRunIfInFlight(
+        input.runId,
+        update,
+        { requireRunning: true },
+      ))
+        ? "failed"
+        : "reclaimed";
+    };
+
+    for (
+      let promptIndex = 0;
+      promptIndex < activePrompts.length;
+      promptIndex++
+    ) {
+      const trackedPrompt = activePrompts[promptIndex];
       if (explorerModels.length === 0) {
         promptResults.push({
           promptId: trackedPrompt.id,
@@ -216,6 +262,7 @@ export async function executeAiVisibilityRun(input: {
       }
 
       promptExplorerCalls += 1;
+      const isGuardedQ1 = guardedTwaSet43 && promptIndex === 0;
       try {
         const ask = () =>
           explorePrompt(
@@ -231,32 +278,50 @@ export async function executeAiVisibilityRun(input: {
             // cached by a run inside the 7-day TTL (NIC-1008).
             { skipCacheRead: true },
           );
-        const { explorer, retried } = await exploreWithOneRetry(ask);
+        const { explorer, retried } = isGuardedQ1
+          ? { explorer: await ask(), retried: false }
+          : await exploreWithOneRetry(ask);
         if (retried) promptRetries += 1;
-        await applyNameGrades(
-          explorer.results,
-          config.brand,
-          project.domain ?? "",
-          input.nameBudget,
-          runJevLedger(input.runId, input.nameBudget.capUsd),
-        );
-        promptResults.push({
+        const entry = {
           promptId: trackedPrompt.id,
           prompt: trackedPrompt.prompt,
           fetchedAt: explorer.fetchedAt,
           results: explorer.results,
-        });
+        };
+        if (!(isGuardedQ1 && isIncompletePrompt(entry, explorerModels))) {
+          await applyNameGrades(
+            explorer.results,
+            config.brand,
+            project.domain ?? "",
+            input.nameBudget,
+            guardedTwaSet43
+              ? null
+              : runJevLedger(input.runId, input.nameBudget.capUsd),
+          );
+        }
+        promptResults.push(entry);
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "Prompt explorer failed";
         promptResults.push({
           promptId: trackedPrompt.id,
           prompt: trackedPrompt.prompt,
           fetchedAt: null,
-          error: message,
+          error: formatRunErrorMessage(
+            error,
+            guardedTwaSet43,
+            "Prompt explorer failed",
+          ),
           results: [],
         });
       }
+      if (isGuardedQ1) {
+        const stopped = await guardedFail("q1_stop");
+        if (stopped) return stopped;
+      }
+    }
+
+    if (guardedTwaSet43) {
+      const incomplete = await guardedFail("incomplete_run");
+      if (incomplete) return incomplete;
     }
 
     const { promptsChecked, promptsUndecided, promptsWithBrand } =
@@ -307,7 +372,11 @@ export async function executeAiVisibilityRun(input: {
   } catch (error) {
     await failRunIfActive(
       input.runId,
-      error instanceof Error ? error.message : "AI visibility check failed",
+      formatRunErrorMessage(
+        error,
+        guardedTwaSet43,
+        "AI visibility check failed",
+      ),
     );
     throw error;
   }
